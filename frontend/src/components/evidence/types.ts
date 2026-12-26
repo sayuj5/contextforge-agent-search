@@ -20,10 +20,14 @@ export interface InspectionPanelProps {
   isLoading: boolean;
   error: string | null;
   onSelectSlice: (item: OutlineItem) => void;
+  onRetry?: () => void;
 }
 
 export interface SliceViewerProps {
   slice: OpenResponse | null;
+  sliceTitle?: string;
+  sourceUrl?: string;
   isLoading: boolean;
   error: string | null;
+  onRetry?: () => void;
 }

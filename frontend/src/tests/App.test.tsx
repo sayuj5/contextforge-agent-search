@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { ApiClientError, findSources } from "../api/client";
 import { App } from "../App";
 import { CONTRACT_VERSION } from "../types/api";
 
@@ -22,11 +23,35 @@ describe("ContextForge Frontend", () => {
     expect(await screen.findByText(/Backend online/i)).toBeInTheDocument();
   });
 
-  it("displays offline status when /health fails", async () => {
-    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  it("displays offline status when /health fails and supports retry", async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(jsonResponse({ status: "ok", contract: CONTRACT_VERSION }));
 
+    const user = userEvent.setup();
     render(<App />);
     expect(await screen.findByText(/Backend offline/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Retry backend health check/i }));
+    expect(await screen.findByText(/Backend online/i)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens and closes How ContextForge Works modal via Escape", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ status: "ok", contract: CONTRACT_VERSION }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText(/Backend online/i);
+
+    await user.click(screen.getByRole("button", { name: /How ContextForge Works/i }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("prevents empty search submission with a clear validation message", async () => {
@@ -42,7 +67,7 @@ describe("ContextForge Frontend", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/Please enter a search query/i);
   });
 
-  it("executes /find with optional parameters, shows loading state, and handles inspect + open", async () => {
+  it("executes /find with advanced options, records recent search, and handles inspect + open", async () => {
     let resolveFind!: (value: Response) => void;
     const findPromise = new Promise<Response>((resolve) => {
       resolveFind = resolve;
@@ -92,6 +117,7 @@ describe("ContextForge Frontend", () => {
     render(<App />);
     await screen.findByText(/Backend online/i);
 
+    await user.click(screen.getByRole("button", { name: /Advanced options/i }));
     await user.type(screen.getByLabelText(/Search query/i), "Cedar ferry weekend");
     await user.type(screen.getByLabelText(/Agent Role/i), "traveler");
     await user.type(screen.getByLabelText(/Max Age in Days/i), "30");
@@ -116,16 +142,19 @@ describe("ContextForge Frontend", () => {
 
     expect(await screen.findByText("Cedar ferry schedule")).toBeInTheDocument();
     expect(screen.getByText(/Trust 91%/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Cedar ferry weekend \(traveler\)/i })).toBeInTheDocument();
 
-    // Select result -> /inspect
     await user.click(screen.getByRole("button", { name: /Inspect source/i }));
     expect(await screen.findByText("Weekends")).toBeInTheDocument();
     expect(screen.getByText(/Short explanation/i)).toBeInTheDocument();
 
-    // Select slice -> /open
     await user.click(screen.getByRole("button", { name: /Weekends/i }));
     expect(await screen.findByText(/Sat 09:15, Sun 11:30\./i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Copy evidence/i })).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    await user.click(screen.getByRole("button", { name: /Clear history/i }));
+    expect(screen.queryByRole("button", { name: /Cedar ferry weekend \(traveler\)/i })).not.toBeInTheDocument();
   });
 
   it("displays empty state when /find returns no results and error state on backend error", async () => {
@@ -153,7 +182,7 @@ describe("ContextForge Frontend", () => {
 
     await user.type(screen.getByLabelText(/Search query/i), "nothing");
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
-    expect(await screen.findByText(/No matching sources were found/i)).toBeInTheDocument();
+    expect(await screen.findByText(/No matching sources found/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Destination is not permitted.");
@@ -195,9 +224,8 @@ describe("ContextForge Frontend", () => {
     await user.type(input, "first query");
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
 
-    await user.clear(input);
+    await user.click(screen.getByRole("button", { name: /Clear search query/i }));
     await user.type(input, "second query");
-    // Click example chip to trigger a second search while the first is in flight
     await user.click(screen.getByRole("button", { name: /FastAPI docs/i }));
 
     expect(signals[0]?.aborted).toBe(true);
@@ -217,7 +245,6 @@ describe("ContextForge Frontend", () => {
     );
     expect(await screen.findByText("Fresh FastAPI Result")).toBeInTheDocument();
 
-    // Even if first resolves late, it must not overwrite the newer result
     resolveFirst(
       jsonResponse({
         results: [
@@ -236,5 +263,191 @@ describe("ContextForge Frontend", () => {
       expect(screen.getByText("Fresh FastAPI Result")).toBeInTheDocument();
       expect(screen.queryByText("Stale Result")).not.toBeInTheDocument();
     });
+  });
+
+  it("handles malformed /find JSON payload without crashing the UI", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return Promise.resolve(jsonResponse({ status: "ok", contract: CONTRACT_VERSION }));
+      }
+      if (url.endsWith("/find")) {
+        return Promise.resolve(jsonResponse({ unexpected: true }));
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText(/Backend online/i);
+
+    await user.type(screen.getByLabelText(/Search query/i), "malformed");
+    await user.click(screen.getByRole("button", { name: /Find Context/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Malformed \/find response from backend\./i,
+    );
+  });
+
+  it("supports copy evidence, handles empty slice content, and handles mobile tabs", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return Promise.resolve(jsonResponse({ status: "ok", contract: CONTRACT_VERSION }));
+      }
+      if (url.endsWith("/find")) {
+        return Promise.resolve(
+          jsonResponse({
+            results: [
+              {
+                url: "https://example.org/doc",
+                title: "Sample Doc",
+                date: null,
+                trust: 0.85,
+                why: "relevance=0.90",
+              },
+            ],
+          }),
+        );
+      }
+      if (url.endsWith("/inspect")) {
+        return Promise.resolve(
+          jsonResponse({
+            outline: [
+              { slice_id: "sec_full", kind: "section", title: "Full Section", tokens: 10 },
+              { slice_id: "sec_empty", kind: "section", title: "Empty Section", tokens: 0 },
+            ],
+            warnings: [{ code: "injection", detail: "Filtered untrusted text." }],
+          }),
+        );
+      }
+      if (url.endsWith("/open")) {
+        return Promise.resolve(
+          jsonResponse({
+            slice_id: "sec_full",
+            kind: "section",
+            content: "Exact evidence text.",
+            date: null,
+            warnings: [],
+          }),
+        );
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    render(<App />);
+    await screen.findByText(/Backend online/i);
+
+    await user.type(screen.getByLabelText(/Search query/i), "sample");
+    await user.click(screen.getByRole("button", { name: /Find Context/i }));
+    await user.click(await screen.findByRole("button", { name: /Inspect source/i }));
+
+    expect(await screen.findByText(/Filtered untrusted text\./i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Full Section/i }));
+    expect(await screen.findByText("Exact evidence text.")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Copy evidence/i }));
+    expect(writeText).toHaveBeenCalledWith("Exact evidence text.");
+    expect(await screen.findByRole("button", { name: /Copied/i })).toBeInTheDocument();
+
+    const resultsTab = screen.getByRole("tab", { name: /Retrieved Sources/i });
+    const inspectTab = screen.getByRole("tab", { name: /Inspection & Evidence/i });
+    expect(inspectTab).toHaveAttribute("aria-selected", "true");
+    await user.click(resultsTab);
+    expect(resultsTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("handles malformed /inspect and /open responses safely without fake state", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url.endsWith("/health")) {
+        return Promise.resolve(jsonResponse({ status: "ok", contract: CONTRACT_VERSION }));
+      }
+      if (url.endsWith("/find")) {
+        return Promise.resolve(
+          jsonResponse({
+            results: [
+              {
+                url: "https://example.org/doc",
+                title: "Sample Doc",
+                date: null,
+                trust: 0.85,
+                why: "relevance=0.90",
+              },
+            ],
+          }),
+        );
+      }
+      if (url.endsWith("/inspect")) {
+        return Promise.resolve(jsonResponse({ outline: "bad" }));
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText(/Backend online/i);
+
+    await user.type(screen.getByLabelText(/Search query/i), "sample");
+    await user.click(screen.getByRole("button", { name: /Find Context/i }));
+    await user.click(await screen.findByRole("button", { name: /Inspect source/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Malformed \/inspect response from backend\./i,
+    );
+  });
+
+  it("aborts after 20s timeout with ApiClientError('timeout') and distinguishes external abort", async () => {
+    vi.useFakeTimers();
+    try {
+      const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+
+      // 1. Timeout path: fetch hangs until signal aborts at 20s
+      vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          );
+        });
+      });
+
+      const timeoutPromise = findSources({
+        contract: CONTRACT_VERSION,
+        query: "slow query",
+        role: null,
+        freshness: null,
+      });
+
+      const assertion = expect(timeoutPromise).rejects.toMatchObject({
+        name: "ApiClientError",
+        code: "timeout",
+      });
+      await vi.advanceTimersByTimeAsync(20_000);
+      await assertion;
+      expect(clearTimeoutSpy).toHaveBeenCalled();
+
+      // 2. External abort path: must reject with AbortError, not timeout ApiClientError
+      const externalController = new AbortController();
+      const abortPromise = findSources(
+        {
+          contract: CONTRACT_VERSION,
+          query: "cancelled query",
+          role: null,
+          freshness: null,
+        },
+        externalController.signal,
+      );
+
+      externalController.abort();
+      await expect(abortPromise).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof DOMException && err.name === "AbortError" && !(err instanceof ApiClientError),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

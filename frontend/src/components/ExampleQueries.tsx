@@ -1,4 +1,4 @@
-interface ExampleQuery {
+export interface ExampleQuery {
   label: string;
   query: string;
   role: string;
@@ -16,10 +16,8 @@ interface ExampleQueriesProps {
 
 export function ExampleQueries({ onSelect }: ExampleQueriesProps) {
   return (
-    <div className="example-chips" aria-label="Example queries">
-      <span style={{ fontSize: "0.8rem", color: "var(--text-muted)", fontWeight: 600 }}>
-        Examples:
-      </span>
+    <div className="chip-row" aria-label="Example queries">
+      <span className="chip-label">Examples:</span>
       {EXAMPLES.map((ex) => (
         <button
           key={ex.label}

@@ -111,40 +111,70 @@ async function requestJson<T>(
   }
 }
 
-export function checkHealth(signal?: AbortSignal): Promise<HealthResponse> {
-  return requestJson<HealthResponse>("/health", {
+export async function checkHealth(signal?: AbortSignal): Promise<HealthResponse> {
+  const data = await requestJson<HealthResponse>("/health", {
     method: "GET",
     timeoutMs: 5_000,
     signal,
   });
+  if (!data || typeof data.status !== "string") {
+    throw new ApiClientError("Malformed /health response from backend.", "http");
+  }
+  return data;
 }
 
-export function findSources(payload: FindRequest, signal?: AbortSignal): Promise<FindResponse> {
-  return requestJson<FindResponse>("/find", {
+export async function findSources(payload: FindRequest, signal?: AbortSignal): Promise<FindResponse> {
+  const data = await requestJson<FindResponse>("/find", {
     method: "POST",
     body: JSON.stringify(payload),
     signal,
   });
+  if (
+    !data ||
+    !Array.isArray(data.results) ||
+    data.results.some((r) => !r || typeof r.url !== "string" || typeof r.title !== "string")
+  ) {
+    throw new ApiClientError("Malformed /find response from backend.", "http");
+  }
+  return data;
 }
 
-export function inspectSource(
+export async function inspectSource(
   payload: InspectRequest,
   signal?: AbortSignal,
 ): Promise<InspectResponse> {
-  return requestJson<InspectResponse>("/inspect", {
+  const data = await requestJson<InspectResponse>("/inspect", {
     method: "POST",
     body: JSON.stringify(payload),
     signal,
   });
+  if (
+    !data ||
+    !Array.isArray(data.outline) ||
+    !Array.isArray(data.warnings) ||
+    data.outline.some((o) => !o || typeof o.slice_id !== "string" || typeof o.title !== "string")
+  ) {
+    throw new ApiClientError("Malformed /inspect response from backend.", "http");
+  }
+  return data;
 }
 
-export function openEvidenceSlice(
+export async function openEvidenceSlice(
   payload: OpenRequest,
   signal?: AbortSignal,
 ): Promise<OpenResponse> {
-  return requestJson<OpenResponse>("/open", {
+  const data = await requestJson<OpenResponse>("/open", {
     method: "POST",
     body: JSON.stringify(payload),
     signal,
   });
+  if (
+    !data ||
+    typeof data.slice_id !== "string" ||
+    typeof data.content !== "string" ||
+    !Array.isArray(data.warnings)
+  ) {
+    throw new ApiClientError("Malformed /open response from backend.", "http");
+  }
+  return data;
 }

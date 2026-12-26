@@ -1,15 +1,44 @@
 import { HelpCircle, X } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { HealthIndicator, type HealthStatus } from "./HealthIndicator";
 
 interface AppShellProps {
   healthStatus: HealthStatus;
   healthContract?: string;
+  onRetryHealth?: () => void;
   children: ReactNode;
 }
 
-export function AppShell({ healthStatus, healthContract, children }: AppShellProps) {
+export function AppShell({
+  healthStatus,
+  healthContract,
+  onRetryHealth,
+  children,
+}: AppShellProps) {
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!howItWorksOpen) {
+      return;
+    }
+    closeButtonRef.current?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHowItWorksOpen(false);
+        triggerButtonRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [howItWorksOpen]);
+
+  function closeModal() {
+    setHowItWorksOpen(false);
+    triggerButtonRef.current?.focus();
+  }
 
   return (
     <div className="app-shell">
@@ -17,7 +46,11 @@ export function AppShell({ healthStatus, healthContract, children }: AppShellPro
         <div className="app-header-inner">
           <div className="brand">
             <div className="brand-mark" aria-hidden="true">
-              CF
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+                <rect x="3" y="3" width="8" height="8" rx="1.5" stroke="currentColor" strokeWidth="2" />
+                <rect x="13" y="3" width="8" height="8" rx="1.5" stroke="currentColor" strokeWidth="2" />
+                <rect x="3" y="13" width="18" height="8" rx="1.5" stroke="currentColor" strokeWidth="2" />
+              </svg>
             </div>
             <div>
               <h1 className="brand-title">ContextForge</h1>
@@ -26,13 +59,18 @@ export function AppShell({ healthStatus, healthContract, children }: AppShellPro
           </div>
 
           <nav className="header-actions" aria-label="Primary navigation">
-            <HealthIndicator status={healthStatus} contract={healthContract} />
+            <HealthIndicator
+              status={healthStatus}
+              contract={healthContract}
+              onRetry={onRetryHealth}
+            />
             <button
+              ref={triggerButtonRef}
               type="button"
               className="btn btn-sm"
               onClick={() => setHowItWorksOpen(true)}
             >
-              <HelpCircle size={15} aria-hidden="true" />
+              <HelpCircle size={14} aria-hidden="true" />
               How ContextForge Works
             </button>
           </nav>
@@ -47,6 +85,11 @@ export function AppShell({ healthStatus, healthContract, children }: AppShellPro
           role="dialog"
           aria-modal="true"
           aria-labelledby="how-it-works-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              closeModal();
+            }
+          }}
         >
           <div className="modal-dialog">
             <div
@@ -54,39 +97,47 @@ export function AppShell({ healthStatus, healthContract, children }: AppShellPro
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "center",
-                marginBottom: "0.75rem",
+                gap: "0.75rem",
               }}
             >
-              <h2 id="how-it-works-title" style={{ margin: 0, fontSize: "1.1rem" }}>
+              <h2 id="how-it-works-title" style={{ margin: 0, fontSize: "1.05rem" }}>
                 How ContextForge Works
               </h2>
               <button
+                ref={closeButtonRef}
                 type="button"
                 className="btn btn-sm"
-                onClick={() => setHowItWorksOpen(false)}
+                onClick={closeModal}
                 aria-label="Close modal"
               >
                 <X size={15} aria-hidden="true" />
               </button>
             </div>
 
-            <p style={{ marginTop: 0, color: "var(--text-secondary)" }}>
-              ContextForge retrieves verifiable, bounded context for AI agents in three stages:
+            <p style={{ margin: "0.6rem 0 0", color: "var(--text-secondary)", fontSize: "0.88rem" }}>
+              ContextForge retrieves verifiable, bounded context for AI agents using the{" "}
+              <code>agent-search/1</code> contract:
             </p>
-            <ol style={{ paddingLeft: "1.2rem", color: "var(--text-secondary)" }}>
+            <ol className="workflow-steps">
               <li>
-                <strong>Discover &amp; Rank (<code>POST /find</code>):</strong> Finds sources via
-                supplied site search or public discovery, then ranks them by BM25 relevance,
-                authority, role fit, and freshness.
+                <strong>Discover sources (<code>POST /find</code>):</strong> Queries a supplied
+                search URL or public discovery providers.
               </li>
               <li>
-                <strong>Inspect Structure (<code>POST /inspect</code>):</strong> Fetches the
-                target page safely, isolates prompt-injection directives, and returns a compact
-                outline of sections, tables, and charts with token counts.
+                <strong>Rank relevant sources:</strong> Scores candidates deterministically by BM25
+                relevance, domain authority, role alignment, and freshness.
               </li>
               <li>
-                <strong>Open Exact Evidence (<code>POST /open</code>):</strong> Retrieves the exact
-                content for a stable <code>slice_id</code> without re-running search.
+                <strong>Inspect document structure (<code>POST /inspect</code>):</strong> Fetches
+                the selected page safely, surfaces safety warnings, and builds a compact outline.
+              </li>
+              <li>
+                <strong>Identify useful evidence:</strong> Distinguishes sections, tables, and
+                charts with token counts so agents only open what they need.
+              </li>
+              <li>
+                <strong>Open exact content slices (<code>POST /open</code>):</strong> Retrieves the
+                exact text for a stable <code>slice_id</code> independent of the search query.
               </li>
             </ol>
           </div>
