@@ -139,33 +139,62 @@ flowchart LR
 
 ## 9. Local Setup
 
+### Local demo with the integrated backend
+
+Run these commands from the repository root with Python 3.11 and Node.js 22 or newer.
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m playwright install chromium
-copy .env.example .env
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+.\.venv\Scripts\python.exe -m scripts.demo_ui --browser
+```
+
+Open [the local demo](http://127.0.0.1:8788/). On Windows, double-click `Start-ContextForge.cmd` to reopen it after setup. The launcher uses the existing build when available. Rebuild after pulling UI changes. Stop the server with Ctrl+C in its terminal. On macOS or Linux, use `.venv/bin/python` and `npm` in place of the Windows commands.
+
+The demo serves the built React UI at the root and mounts the existing FastAPI application under `/api`. Both use the same loopback address. The standalone engine and benchmark launcher still use `app.main:app` on port 8787 and require no Node.js frontend setup.
+
+### Development with hot reload
+
+Start the API from the repository root.
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8787
 ```
 
+In another terminal, run `npm.cmd --prefix frontend run dev`. Vite proxies `/api/*` to port 8787. Keep the default `VITE_API_BASE_URL=/api` for the integrated demo.
+
 ## 10. Testing
 
+### Backend
+
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests/test_team_api.py
-.\.venv\Scripts\python.exe -m pytest -q -rs
+.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\ruff.exe check app tests scripts
 ```
 
-## 11. Demo Instructions (3-Minute Demo)
+### Frontend
 
-1. Start the server: `.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8787`
-2. Run the demo script against the local server (or in-process):
-   ```powershell
-   .\.venv\Scripts\python.exe scripts\demo.py
-   ```
-   This demonstrates `/health`, `/find` (role-aware ranking + freshness), `/inspect` (section/table/chart outline + injection warning), and `/open` (query-independent exact slice retrieval).
+```powershell
+cd frontend
+npm run lint
+npx tsc --noEmit
+npm run test
+npm run build
+```
 
-## 12. Known Limitations
+## 11. Recording a short demo
 
-- Public discovery (`public_discover`) relies on live DuckDuckGo HTML and Wikipedia API responses when `source` is `null`.
-- Playwright Chromium browser download failed in this Windows environment due to a transient SSL error from `cdn.playwright.dev`; static HTML crawling and `MockTransport` integration tests pass, while live Chromium JS rendering remains unverified locally.
-- `produck` MCP server verification could not be completed in this Windows environment because `produck/mcp.json` invokes `sh`, which is not available on Windows `PATH`.
+1. Open the local UI and check that the header shows the online agent-search/1 backend.
+2. Choose **Workers limits**. Show the ranked source, its URL, the trust score and the ranking explanation. Open **Advanced options** to show the role the example submitted.
+3. Select **Inspect source**. Point out the source link, warning area, section title and estimated token count.
+4. Click the outline entry to retrieve evidence. Compare **Raw text** with the formatted table and use **Copy evidence**. Expand **Source details** to show the exact slice ID.
+5. Try **Sydney Opera House** for a different source type, or enter your own query. Recent searches last only for the current page session. Clear history before recording a new take.
+
+## 12. Known limitations
+
+- Public sources require internet access and can change or rate-limit requests. The UI displays the engine's retrieved text and source metadata. It does not generate a separate answer.
+- The UI supports public queries and supplied search URLs. Keep private credentials out of search fields. The API supports account parameters separately.
+- The formatted view recognizes rectangular pipe-delimited data. Raw text and copying preserve the original evidence, including whitespace.
