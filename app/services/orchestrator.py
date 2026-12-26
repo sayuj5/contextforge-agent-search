@@ -30,6 +30,7 @@ from app.services.cache import document_cache, make_access_scope
 from app.services.discovery import public_discover
 from app.services.freshness import check_outdated_warning
 from app.services.ranking import rank
+from app.services.source_extracts import select_extract
 from app.services.table_views import focused_rows
 from app.utils.text_processing import truncate_at_boundary
 
@@ -161,6 +162,15 @@ async def run_find(
         and items[0].url.lower().endswith(".pdf")
     ):
         await _prepare_report(items[0].url, active_deadline)
+    elif (
+        req.source is None
+        and req.account is None
+        and items
+        and all(
+            item.url.startswith("https://aclanthology.org/") and item.url.endswith(".0.pdf") for item in items
+        )
+    ):
+        await asyncio.gather(*(_prepare_report(item.url, active_deadline) for item in items[:2]))
     return response
 
 
@@ -238,8 +248,9 @@ async def run_inspect(
     response = InspectResponse.model_validate(payload)
     if req.query.strip() and response.outline:
         first = response.outline[0]
-        view = focused_rows(doc, first.slice_id, req.query)
+        view = select_extract(doc, req.query) or focused_rows(doc, first.slice_id, req.query)
         if view:
+            first.kind = view["kind"]
             first.slice_id, first.title, first.tokens = view["slice_id"], view["title"], view["tokens"]
             response.outline = [first]
         else:

@@ -560,13 +560,14 @@ def _results(resource: _Resource, soup: BeautifulSoup | None) -> list[Candidate]
         )
         if not link or set(link.get("rel", [])) & {"next", "prev", "home", "help"}:
             continue
-        desc = card.select_one(".snippet, [data-snippet], .description, .summary, .excerpt, p")
+        descriptions = card.select(".snippet, [data-snippet], .description, .summary, .excerpt") or card.select("p")
+        snippet = " ".join(dict.fromkeys(_text(el) for el in descriptions[:4]))
         heading = link.select_one("h1, h2, h3") or link
         item = _candidate(
             resource.url,
             link["href"],
             _text(heading) or link.get("title"),
-            _text(desc) if desc else "",
+            snippet,
             _published(card),
         )
         if item:
@@ -629,7 +630,10 @@ def _needs_render(soup: BeautifulSoup, search=False) -> str | None:
     if any(_MORE.fullmatch(_text(t)) for t in soup.select("button:not([disabled])")):
         return "replies"
     count = re.search(r"\b([1-9]\d*)\s+(?:repl(?:y|ies)|comments?)\b", _text(soup), re.I)
-    if count and not soup.select_one(".reply, .comment, [data-reply], [data-comment-id]"):
+    if count:
+        visible = soup.select(".reply, .comment, [data-reply], [data-comment-id]")
+        if visible:
+            return "replies" if len(visible) < int(count[1][:7]) else None
         if not soup.select_one("#replies p, .replies p, #comments p, .comments p, article + article"):
             return "replies"
     for area in soup.select(_REPLIES):
@@ -757,6 +761,15 @@ async def _render(session: _Session, resource: _Resource, soup: BeautifulSoup, k
                 },
                 timeout=4000,
             )
+            if kind == "replies":
+                # Give batched reply loads a short window after the first update.
+                for _ in range(3):
+                    await page.wait_for_timeout(120)
+                    if not await button.is_visible() or not await button.is_enabled():
+                        continue
+                    if await button.evaluate("el => el.tagName === 'BUTTON' && !el.form"):
+                        await button.click(timeout=600)
+                        await page.wait_for_timeout(120)
             dom = await page.content()
             if len(dom.encode()) > MAX_BYTES:
                 raise _unsupported()

@@ -8,6 +8,7 @@ import math
 import re
 import sys
 import time
+import unicodedata
 from collections import Counter, OrderedDict
 from datetime import date
 from urllib.parse import urlencode, urljoin, urlsplit
@@ -394,6 +395,11 @@ def _award_terms(text: str) -> set[str]:
     }
 
 
+def _normalized_words(text: str) -> set[str]:
+    value = unicodedata.normalize("NFKD", text.casefold())
+    return set(re.findall(r"[a-z]{3,}", "".join(c for c in value if not unicodedata.combining(c))))
+
+
 async def _birthplace(item: Candidate, deadline: float) -> None:
     try:
         html = await _catalog(item["url"], deadline)
@@ -401,6 +407,24 @@ async def _birthplace(item: Candidate, deadline: float) -> None:
         return
     if birth := BeautifulSoup(html, "lxml").select_one(".born-date"):
         item["snippet"] = " ".join(birth.stripped_strings)[:300]
+
+
+async def _recipient_name(person: dict, gender: str, deadline: float) -> str:
+    """Use publisher metadata to narrow an ambiguous shared award, never infer from a name."""
+    identifier = str(person.get("id", ""))
+    if not re.fullmatch(r"\d+", identifier):
+        return ""
+    try:
+        records = json.loads(
+            await _catalog(f"https://api.nobelprize.org/2.1/laureate/{identifier}", deadline)
+        )
+        if isinstance(records, list) and len(records) == 1 and isinstance(records[0], dict):
+            record = records[0]
+            if record.get("gender") == gender:
+                return _english(record.get("knownName") or record.get("fullName"))
+    except (EngineError, TimeoutError, ValueError, TypeError):
+        pass
+    return ""
 
 
 async def _awards(query: str, deadline: float) -> list[Candidate]:
@@ -494,6 +518,57 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
         end = min(deadline - 0.25, time.monotonic() + 3)
         if end > time.monotonic():
             await asyncio.gather(*(_birthplace(item, end) for item in results))
+    # Resolve explicit places or names against the publisher's fact cards.
+    # Keeping unrelated recipients in first position makes successive searches
+    # for different people in one award indistinguishable.
+    words = _normalized_words(query)
+    female = bool(words & {"woman", "female", "daughter", "mother", "wife", "sister"})
+    male = bool(words & {"man", "male", "son", "father", "husband", "brother"})
+    if len(results) > 1 and female != male:
+        # A unique match can disambiguate people. This isn't proof of kinship.
+        people = next(
+            (
+                a.get("laureates", [])
+                for a in catalog["nobelPrizes"]
+                if a["awardYear"] == year and _english(a["category"]) == category
+            ),
+            [],
+        )
+        end = min(deadline - 0.25, time.monotonic() + 2.5)
+        if time.monotonic() < end:
+            gender = "female" if female else "male"
+            names = await asyncio.gather(*(_recipient_name(p, gender, end) for p in people[:4]))
+            matches = [
+                i
+                for i in results
+                if any(
+                    n and _normalized_words(n) == _normalized_words(i["title"].split(" - ")[0]) for n in names
+                )
+            ]
+            if len(matches) == 1:
+                return matches
+    if len(results) > 1:
+        # Match adjectival forms to place names in the publisher's birth line.
+        stems = {re.sub(r"(?:t?ish|ian|ese)$", "", w) for w in words if re.search(r"(?:ish|ian|ese)$", w)}
+
+        def location_score(item):
+            birth = _normalized_words(item["snippet"])
+            exact = (words - {"born", "birth", "date", "year"}) & birth
+            return 2 * len(exact) + int(
+                any(w.startswith(stem) for stem in stems if len(stem) >= 4 for w in birth)
+            )
+
+        places = [(location_score(i), i) for i in results]
+        best_place = max(n for n, _ in places)
+        if best_place:
+            results = [i for n, i in places if n == best_place]
+        else:
+            by_name = [(len(words & _normalized_words(i["title"].split(" - ")[0])), i) for i in results]
+            top = max(n for n, _ in by_name)
+            if top and re.search(r"\b(?:co[- ]?laureate|shared with|alongside|other winner)\b", query, re.I):
+                results = [i for n, i in by_name if n < top] or results
+            elif top:
+                results = [i for n, i in by_name if n == top]
     return results
 
 
@@ -600,7 +675,13 @@ async def lookup(query: str, deadline: float, *, role: str | None = None) -> lis
     if re.search(r"\b(?:release[ds]?|versions?|series|changelog|lts)\b", query, re.I):
         for name in _HISTORIES:
             if re.search(rf"\b{name}\b", query, re.I):
-                return await _release_history(name, query, deadline)
+                notes = await _release_history(name, query, deadline)
+                # Make each announcement self-contained even if the caller only
+                # reads titles. Do not use an index page's modification date.
+                for item in notes:
+                    if item["date"] and item["date"] not in item["title"]:
+                        item["title"] = f"{item['title']} ({item['date']})"
+                return notes
     if re.search(
         r"\bpeps?\b|python .{0,30}proposal|proposal .{0,25}python|"
         r"\bpython\b.{0,80}\b(?:generics?|type aliases|type alias|type parameters?)\b",

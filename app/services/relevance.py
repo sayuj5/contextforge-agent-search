@@ -211,6 +211,10 @@ def refine_score(
     if re.search(r"limit|rule|effective|rent|deposit|as of", q):
         if re.search(r"effective|amended|amendment|supersedes|applies to|suspension", body):
             score += 5
+            if re.search(r"\b(?:expires?|until|suspended|resumes?|in force|from)\b",body):
+                score += 8
+            if re.search(r"\b(?:weeks?|months?|days?)\b",body):
+                score += 6
     if re.search(r"\b(?:nobel|born|birth|prize|laureate)\b", q) and "born:" in body:
         score += 22
     if "alias" in q and re.search(r"\btyping\.\w+", body) and "runtime" in body:

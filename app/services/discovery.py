@@ -153,10 +153,26 @@ def _topic(query: str) -> str:
         flags=re.I,
     )
     clean = re.sub(r"\s+open[? ]*$", "", clean, flags=re.I) if re.match(r"when did ", query, re.I) else clean
+    clean = re.sub(r"^(?:who|whom|which person)\s+(?:is|was)\s+", "", clean, flags=re.I)
+    clean = re.sub(r"^(?:the\s+)?(?:person|engineer|architect)\s+(?:who|whom)\s+", "", clean, flags=re.I)
+    clean = re.sub(
+        r"^(?:the\s+)?(?:namesake|designer|architect|founder|opening|launch)\s+(?:of|for)\s+(?:the\s+)?",
+        "",
+        clean,
+        flags=re.I,
+    )
+    clean = re.sub(
+        r"\b(?:originally\s+)?located (?:entirely|wholly) (?:in|within)\b",
+        "entirely within",
+        clean,
+        flags=re.I,
+    )
     candidate = re.split(
         r"(?:'s|’s)?\s+(?:was |is |were )?(?:born|birth(?:day)?|died|death|founded|founding|"
         r"dedicated|dedication|opened|opening|launch(?:ed)?|established|original designer|"
-        r"named|namesake|designer|designed by|architect|biography|date of|year of|history)\b",
+        r"named|namesake|designer|designed by|architect|biography|date of|year of|history|"
+        r"first opened|birthplace|officially opened|dedication date|maiden flight|opening date|"
+        r"original architect|chief engineer|name origin|construction date)\b",
         clean,
         maxsplit=1,
         flags=re.I,
@@ -320,14 +336,15 @@ async def public_discover(
             calls.append(_search_wikipedia(client, focus, remaining))
         tasks = [asyncio.create_task(c) for c in calls]
         try:
-            await asyncio.wait(tasks, timeout=remaining)
+            await asyncio.wait(tasks, timeout=max(0.1, remaining - 1.6))
         finally:
             for task in tasks:
                 if not task.done():
                     task.cancel()
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        if isinstance(results[1], list) and (name := _leader_reference(query, results[1])):
+        snippets = [x for batch in results if isinstance(batch, list) for x in batch]
+        if name := _leader_reference(query, snippets):
             try:
                 seconds = min(3, end - time.monotonic())
                 if seconds > 0.2:

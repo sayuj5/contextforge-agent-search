@@ -299,7 +299,7 @@ def _extract_inline_text(node: Tag | NavigableString) -> str:
         name = cur.name or ""
         if name in _DROP_ALWAYS or is_hidden_element(cur):
             return
-        if name == "a" and ("page-label" in _class_str(cur) or "pilcrow" in _class_str(cur)):
+        if name == "a" and set(_class_str(cur).split()) & {"page-label","pilcrow","footnotemark","headerlink"}:
             return
         if name == "abbr" and cur.find_parent("th") and cur.get("title"):
             label = cur.get_text(strip=True)
@@ -825,7 +825,7 @@ def _extract_post_header(post: Tag) -> tuple[str, str | None]:
     if isinstance(reply_to, str) and reply_to.strip():
         meta_parts.append(f"Reply to: {clean_single_line(reply_to)}")
 
-    post_id = post.get("data-post-id") or post.get("id")
+    post_id = post.get("data-post-id") or post.get("data-comment-id") or post.get("id")
     if isinstance(post_id, str) and post_id.strip():
         meta_parts.append(f"Post: {clean_single_line(post_id)}")
 
@@ -1139,7 +1139,7 @@ def _extract_blocks_from_html(
                 return
 
         # Lists preserve bullets, numbering, and definition labels.
-        if name in ("ul", "ol") and node.find(["h2", "h3", "table", "article"]):
+        if name in ("ul", "ol") and (node.find(["h2", "h3", "table", "article"]) or node.find(_is_post_container)):
             # Some tab controls contain complete articles inside list items.
             for child in node.children:
                 walk(child, inside_post=inside_post)
@@ -1297,6 +1297,12 @@ async def build_document(*, page: Page, deadline: float) -> Document:
         if not page_date:
             page_date = _extract_page_meta_date(soup)
         root = _select_content_root(soup)
+        # Prize pages put related recipients and navigation before the actual
+        # biography. Keep the name, dates and motivation in the same section.
+        if url.startswith("https://www.nobelprize.org/prizes/") and "/facts/" in url:
+            born = soup.select_one(".content .born-date")
+            if born and (identity := born.find_parent(class_="content")):
+                root = identity
         doc_title = _extract_doc_title(soup, root)
         drafts = _extract_blocks_from_html(soup, root, doc_title, deadline)
         if not drafts and raw_text.strip():
@@ -1312,6 +1318,10 @@ async def build_document(*, page: Page, deadline: float) -> Document:
         if not is_safe_public_text(d.content):
             raise EngineError("unsupported", "Passage cannot be safely represented as text.")
         content = d.content.strip()
+        if url.startswith("https://peps.python.org/") and d.kind == "table" and doc_title:
+            content = f"{doc_title}\n{content}"
+        if edition := re.fullmatch(r"https://aclanthology.org/(\d{4})\.([a-z]+)-[a-z]+\.0\.pdf", url):
+            content = f"{edition[2].upper()} {edition[1]} — {d.title}\n{content}"
         if not content:
             continue
         heading_path_str = " > ".join(d.heading_path)

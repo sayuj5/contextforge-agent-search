@@ -71,9 +71,9 @@ _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "security": ("security", "cve", "owasp", "vulnerability", "advisory", "auth", "ssrf", "injection", "nist", "tenant", "isolation", "sandbox", "encryption", "permissions"),
     "researcher": ("paper", "study", "arxiv", "analysis", "dataset", "benchmark", "journal", "survey", "wikipedia"),
     "analyst": ("report", "metrics", "data", "comparison", "statistics", "market", "benchmark", "quarterly", "forecast"),
-    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density", "event", "festival", "catering", "venue", "outdoor", "hire", "rental", "capacity", "events", "festivals", "vendors", "caterers"),
-    "education": ("school", "student", "education", "enrollment", "district", "teacher", "course", "teaching", "class", "classes", "workshop", "training", "community", "lessons", "learning", "instruction", "courses"),
-    "relief": ("emergency", "relief", "disaster", "aid", "shelter", "evacuation", "supplies", "response", "rescue", "humanitarian", "deployment", "displaced"),
+    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density", "event", "festival", "catering", "venue", "outdoor", "hire", "rental", "capacity", "events", "festivals", "vendors", "caterers", "organiser", "organizer", "crowds", "concert", "wedding", "bookings"),
+    "education": ("school", "student", "education", "enrollment", "district", "teacher", "course", "teaching", "class", "classes", "workshop", "training", "community", "lessons", "learning", "instruction", "courses", "curriculum", "instructor", "pupils", "classroom", "workshops", "students"),
+    "relief": ("emergency", "relief", "disaster", "aid", "shelter", "evacuation", "supplies", "response", "rescue", "humanitarian", "deployment", "displaced", "evacuees", "crisis", "responders", "flood", "survivors"),
     "legal": ("policy", "compliance", "regulation", "terms", "license", "gdpr", "law", "gov"),
 }
 
@@ -205,7 +205,7 @@ def _role_alignment(role: str | None, url: str, title: str, snippet: str) -> flo
     haystack = f"{url} {title} {snippet}".lower()
     words = set(re.findall(r"\w+", haystack)) | set(re.findall(r"[\w-]+", haystack))
     hits = sum(1 for kw in keywords if kw in words)
-    return min(1.0, 0.15 + 0.29 * hits)
+    return min(1.0, 0.12 + 0.48 * bool(hits) + 0.14 * hits)
 
 
 def _bm25_scores(docs: list[list[str]], query_tokens: list[str], k1: float = 1.5, b: float = 0.75) -> list[float]:
@@ -295,7 +295,7 @@ async def rank(
         # A multi-word article title contained in the query is a strong topic match.
         topic = cand["title"].removesuffix(" - Wikipedia").lower().strip()
         title_match = len(topic.split()) >= 2 and topic in query.lower()
-        firsthand = re.search(r"\b(?:measured|methodology|test setup|raw data|reproducible|p99|latency|sample size)\b", haystack_lower)
+        firsthand = re.search(r"\b(?:measured|methodology|test setup|raw data|reproducible|p99|latency|sample size|benchmarked|load test|(?:we|i) (?:tested|ran|timed)|test harness|throughput)\b", haystack_lower)
         comparison = bool(set(query_tokens) & {"faster", "performance", "fastest", "latency", "benchmark", "throughput", "jobs", "test", "measurements", "measured"})
         primary_notice = bool(re.search(r"\b(?:recall(?:ed|s)?|safety|withdrawal|lots?|advisory)\b", query, re.I))
         notice_score = 0.0
@@ -311,14 +311,14 @@ async def rank(
                 notice_score += 0.45
             if re.search(r"\b(?:reviews?|comments?|forum|testimonials?)\b", haystack_lower):
                 notice_score -= 0.85
-        if comparison and re.search(r"\b(?:roundup|top \d+|affiliate|sponsored|listicle)\b", haystack_lower):
+        if comparison and re.search(r"\b(?:roundup|top \d+|affiliate|sponsored|listicle|commission|buyer.s guide)\b", haystack_lower):
             notice_score -= 0.15
         combined = (
             notice_score
             + 0.34 * bm25
             + 0.25 * coverage
             + (0.18 if title_match else 0.0)
-            + (0.45 if comparison and firsthand else 0.0)
+            + (0.68 if comparison and firsthand and rel_gate == 1.0 else 0.0)
             + phrase_bonus
             + rel_gate * (0.20 * auth + 0.86 * role_score + 0.18 * fresh)
             - penalty
@@ -350,10 +350,14 @@ async def rank(
     # Deterministic sort invariant to candidate input order
     scored.sort(key=lambda item: (-round(item[0], 6), -item[3]["trust"], item[1]))
 
-    if chronological and all(row[3]["date"] for row in scored) and all(
+    if all(row[3]["date"] for row in scored) and all(
         "release" in row[3]["title"].lower() for row in scored
     ):
+        if chronological and as_of:
+            scored = [row for row in scored if row[3]["date"] <= as_of]
         scored.sort(key=lambda row: row[3]["date"], reverse=True)
+        for index, (_, _, _, result) in enumerate(scored, start=1):
+            result["why"] = f"Release {index} of {len(scored)} by publication date, newest first ({result['date']})"
 
     if scored and all(re.match(r"^\d{4} .*Front Matter$", row[3]["title"]) for row in scored):
         scored.sort(key=lambda row: row[3]["title"][:4], reverse=True)

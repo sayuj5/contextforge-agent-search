@@ -8,6 +8,7 @@ contract keys and enforces the 262,144-byte serialized UTF-8 ceiling.
 from __future__ import annotations
 
 from app.models.document import Document, EngineError, Evidence, WarningItem
+from app.services.source_extracts import select_extract
 from app.services.table_views import resolve_rows
 from app.utils.text_processing import (
     MAX_OPEN_BYTES,
@@ -35,6 +36,10 @@ async def open_slice(*, document: Document, slice_id: str, deadline: float) -> d
             target = ev
             break
 
+    if target is None and slice_id.startswith("sec-extract_"):
+        view = select_extract(document, requested_id=slice_id)
+        if view and view["slice_id"] == slice_id:
+            target = view
     if target is None and slice_id.startswith("rows/"):
         target = resolve_rows(document, slice_id)
     if target is None:
