@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><title>Worker deadlock after queue upgrade</title></head>
+<body>
+  <main>
+    <h1>Worker deadlock after queue upgrade</h1>
+    <article class="post" data-post-id="p1" data-author="nina_ops">
+      <header><time datetime="2026-12-10">2026-12-10</time></header>
+      <p>After upgrading the job worker to v4.2.1, consumers stall at 100% memory under burst loads of 5,000 tasks/min.</p>
+      <pre>worker.start(prefetch=0, timeout_ms=30000)</pre>
+      <article class="reply" data-post-id="p2" data-reply-to="p1" data-author="dev_omar">
+        <header><time datetime="2026-12-11">2026-12-11</time></header>
+        <p>Did you test setting prefetch to 16? Unbounded prefetch triggers the bug.</p>
+      </article>
+      <article class="reply confirmed" data-post-id="p3" data-reply-to="p2" data-author="nina_ops">
+        <header><time datetime="2026-12-12">2026-12-12</time></header>
+        <p>Confirmed fix: setting prefetch=16 and max_inflight=64 resolved the stall with p99 latency dropping from 4.8s to 180ms.</p>
+      </article>
+    </article>
+  </main>
+</body>
+</html>
