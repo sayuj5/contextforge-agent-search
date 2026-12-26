@@ -4,6 +4,12 @@
 
 ContextForge is a local, deterministic, security-hardened HTTP context retrieval engine built for AI agents using the `agent-search/1` contract.
 
+[**Watch the 2:36 prototype demo**](docs/demo/ContextForge-Demo.mp4?raw=true) · [Captions](docs/demo/ContextForge.srt) · [Transcript](docs/demo/Narration.txt)
+
+[![ContextForge demo cover](docs/demo/ContextForge-Cover.png)](docs/demo/ContextForge-Demo.mp4?raw=true)
+
+The recording shows the same query returning different sources for engineering, finance and security. It also shows how to open one 58-token passage from five Python style guide entries totaling an estimated 1,223 tokens. Those estimates cover the retrieved text only.
+
 ---
 
 ## 1. What ContextForge Is

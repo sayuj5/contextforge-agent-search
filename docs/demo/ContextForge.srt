@@ -1,0 +1,110 @@
+1
+00:00:00,000 --> 00:00:06,079
+Why spend thousands of tokens on an entire
+web page when the answer fits in one sentence?
+
+2
+00:00:06,080 --> 00:00:15,079
+We're NullForge. For Hack the Flame, we built ContextForge,
+a search engine that helps AI agents pick out the evidence they need.
+
+3
+00:00:15,080 --> 00:00:22,839
+This working prototype uses React and TypeScript.
+Behind it is the same Python service that an agent calls.
+
+4
+00:00:22,840 --> 00:00:34,159
+We built the backend with FastAPI. It offers three operations. Find ranks
+sources. Inspect maps a document. Open returns the selected evidence.
+
+5
+00:00:34,160 --> 00:00:38,399
+I'll search for Cloudflare Workers, then open Advanced options.
+
+6
+00:00:38,400 --> 00:00:44,839
+Our engineer needs resource limits. I'll set the role
+to engineering and leave the other filters blank.
+
+7
+00:00:44,840 --> 00:00:50,839
+First up is Cloudflare's own limits page.
+We see a trust score and a reason for the ranking.
+
+8
+00:00:50,840 --> 00:00:57,679
+Inspect fetches that page and returns a compact outline,
+with token estimates and any safety warnings.
+
+9
+00:00:57,680 --> 00:01:02,359
+This section is estimated at just 41 tokens. Let's open it.
+
+10
+00:01:02,360 --> 00:01:09,359
+The table compares the free and paid plans. Both list a memory limit of 128 MB.
+
+11
+00:01:09,360 --> 00:01:15,439
+Raw text shows exactly what the agent receives.
+We can copy it without the rest of the page.
+
+12
+00:01:15,440 --> 00:01:22,039
+Source details include the original web address
+and a slice identifier, so we can trace the evidence.
+
+13
+00:01:22,040 --> 00:01:27,159
+Now I'll keep the query exactly the same and change just the role to finance.
+
+14
+00:01:27,160 --> 00:01:32,319
+This time, we get the pricing page. Let's check the minimum monthly charge.
+
+15
+00:01:32,320 --> 00:01:37,639
+Here it is in the publisher's own words. $5 USD per account, per month.
+
+16
+00:01:37,640 --> 00:01:43,519
+Switch to security, and the same query leads
+us to a third source, the security model.
+
+17
+00:01:43,520 --> 00:01:50,879
+Notice the warning. A chart has no accessible data,
+so the engine flags the gap instead of guessing its values.
+
+18
+00:01:50,880 --> 00:01:56,239
+The evidence explains how Cloudflare separates tenants using V8 isolates.
+
+19
+00:01:56,240 --> 00:02:02,119
+For a longer document, let's look up indentation in Python's style guide, PEP 8.
+
+20
+00:02:02,120 --> 00:02:08,159
+Inspect returns five entries, totaling an estimated 1,223 tokens.
+
+21
+00:02:08,160 --> 00:02:14,279
+If our question is about tabs versus spaces,
+we can open just that 58-token section.
+
+22
+00:02:14,280 --> 00:02:19,719
+The first sentence gives us the answer.
+Spaces are the preferred indentation method.
+
+23
+00:02:19,720 --> 00:02:26,559
+That's about 95% fewer estimated tokens
+than opening all five entries in this example.
+
+24
+00:02:26,560 --> 00:02:36,039
+With ContextForge, agents can find sources for their role,
+see the token cost up front, and return evidence you can verify.

@@ -1,0 +1,47 @@
+00:00  Why spend thousands of tokens on an entire web page when the answer fits in one sentence?
+
+00:06  We're NullForge. For Hack the Flame, we built ContextForge, a search engine that helps AI agents pick out the evidence they need.
+
+00:15  This working prototype uses React and TypeScript. Behind it is the same Python service that an agent calls.
+
+00:22  We built the backend with FastAPI. It offers three operations. Find ranks sources. Inspect maps a document. Open returns the selected evidence.
+
+00:34  I'll search for Cloudflare Workers, then open Advanced options.
+
+00:38  Our engineer needs resource limits. I'll set the role to engineering and leave the other filters blank.
+
+00:44  First up is Cloudflare's own limits page. We see a trust score and a reason for the ranking.
+
+00:50  Inspect fetches that page and returns a compact outline, with token estimates and any safety warnings.
+
+00:57  This section is estimated at just 41 tokens. Let's open it.
+
+01:02  The table compares the free and paid plans. Both list a memory limit of 128 MB.
+
+01:09  Raw text shows exactly what the agent receives. We can copy it without the rest of the page.
+
+01:15  Source details include the original web address and a slice identifier, so we can trace the evidence.
+
+01:22  Now I'll keep the query exactly the same and change just the role to finance.
+
+01:27  This time, we get the pricing page. Let's check the minimum monthly charge.
+
+01:32  Here it is in the publisher's own words. $5 USD per account, per month.
+
+01:37  Switch to security, and the same query leads us to a third source, the security model.
+
+01:43  Notice the warning. A chart has no accessible data, so the engine flags the gap instead of guessing its values.
+
+01:50  The evidence explains how Cloudflare separates tenants using V8 isolates.
+
+01:56  For a longer document, let's look up indentation in Python's style guide, PEP 8.
+
+02:02  Inspect returns five entries, totaling an estimated 1,223 tokens.
+
+02:08  If our question is about tabs versus spaces, we can open just that 58-token section.
+
+02:14  The first sentence gives us the answer. Spaces are the preferred indentation method.
+
+02:19  That's about 95% fewer estimated tokens than opening all five entries in this example.
+
+02:26  With ContextForge, agents can find sources for their role, see the token cost up front, and return evidence you can verify.
