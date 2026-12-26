@@ -34,6 +34,7 @@ from app.utils.text_processing import (
     collapse_inline_ws,
     estimate_tokens,
     extract_entities,
+    extract_iso_date,
     extract_query_phrases,
     is_safe_public_text,
     make_slice_id,
@@ -90,7 +91,7 @@ _CHART_HINT_RE = re.compile(
 )
 _TABLE_QUERY_RE = re.compile(
     r"\b(?:table|price|pricing|cost|fee|schedule|departure|timetable|lot|range|limit|"
-    r"quota|compare|comparison|version|spec|matrix|rate|metric|benchmark)\b",
+    r"quota|compare|comparison|version|spec|matrix|rate|metric|benchmark|population|medals?|standings|totals?|balance|revenue|registry)\b",
     re.IGNORECASE,
 )
 _CHART_QUERY_RE = re.compile(
@@ -447,6 +448,11 @@ def _table_to_chunks(
         if header_row_count == len(grid):
             header_row_count = max(0, len(grid) - 1)
 
+    # Some published statements use ordinary cells for a row of period labels.
+    if not header_row_count and len(grid) > 1:
+        periods = sum(bool(re.fullmatch(r"(?:FY\s*)?(?:19|20)\d{2}", v.strip(), re.I)) for v, _ in grid[0])
+        if periods >= 2:
+            header_row_count = 1
     header_grid = grid[:header_row_count]
     data_grid = grid[header_row_count:]
     col_count = len(grid[0])
@@ -493,15 +499,15 @@ def _table_to_chunks(
     # Split large tables into coherent row groups with repeated headers.
     chunks: list[list[str]] = []
     current_rows: list[str] = []
-    current_len = len(prefix_text)
+    current_len = 0
     reserve_footer = len(footer_block) + 2 if footer_block else 0
-    row_budget = max(800, MAX_TABLE_SLICE_CHARS - len(prefix_text) - reserve_footer)
+    row_budget = max(320, MAX_TABLE_SLICE_CHARS - len(prefix_text) - reserve_footer)
 
     if not formatted_data_rows:
         chunks.append([])
     else:
         for r_line in formatted_data_rows:
-            if current_rows and current_len + len(r_line) + 1 > row_budget:
+            if current_rows and (len(current_rows) >= 6 or current_len + len(r_line) + 1 > row_budget):
                 chunks.append(current_rows)
                 current_rows = [r_line]
                 current_len = len(r_line)
@@ -523,7 +529,18 @@ def _table_to_chunks(
         if not content:
             continue
         locator = f"{base_locator}_p{idx:02d}" if total > 1 else base_locator
-        title = f"{base_title} (rows {idx}/{total})" if total > 1 else base_title
+        title = base_title
+        if total > 1:
+            # Label the actual rows, even for ranked tables whose first cell is a number.
+            labels = []
+            for line in row_group:
+                cells = [cell.strip() for cell in line.strip("|").split(" | ") if cell.strip()]
+                if cells:
+                    label = cells[0]
+                    if len(cells) > 1 and not any(c.isalpha() for c in label):
+                        label += " " + next((v for v in cells[1:4] if any(c.isalpha() for c in v)), cells[1])
+                    labels.append(truncate_at_boundary(label, 27))
+            title = f"{truncate_at_boundary(base_title, 55)} ({idx}/{total}) " + ", ".join(labels)
         out.append(
             _DraftSlice(
                 locator=locator,
@@ -700,6 +717,10 @@ def _split_long_text(text: str, target: int = DEFAULT_SLICE_CHARS, hard_max: int
             continue
 
         flush()
+        if "\n" in para:
+            # Preserve column alignment and avoid joining adjacent physical rows.
+            chunks.extend(_split_long_text(para.replace("\n", "\n\n"), target, hard_max))
+            continue
         # Paragraph itself exceeds target: split on sentence boundaries first.
         sentences = re.split(r"(?<=[.!?])\s+", para)
         sent_buf: list[str] = []
@@ -1167,6 +1188,7 @@ async def build_document(*, page: Page, deadline: float) -> Document:
     hidden_warnings: list[WarningItem] = []
 
     drafts: list[_DraftSlice] = []
+    doc_title = ""
     if raw_html.strip():
         soup = _make_soup(raw_html)
         hidden_warnings = extract_hidden_text_directives(soup)
@@ -1229,6 +1251,7 @@ async def build_document(*, page: Page, deadline: float) -> Document:
 
     return {
         "url": url,
+        "title": doc_title,
         "slices": slices,
         "warnings": page_warnings,
     }
@@ -1306,10 +1329,31 @@ def _score_slice(
         elif ent in content_norm:
             score += 1.8
 
+    # Prefer the row that actually identifies the requested entity or code.
+    # Repeated headers and captions should not outrank the matching row.
+    if ev["kind"] == "table":
+        row_terms = set()
+        for line in content_norm.splitlines():
+            if line.startswith("|"):
+                row_terms.update(tokenize_for_search(" ".join(line.split("|")[1:4])))
+        for term in row_terms.intersection(terms):
+            rarity = math.log((total_docs + 1) / (1 + term_df.get(term, 0)))
+            score += (3.5 if term.isdigit() else 3.0) * min(5.0, rarity)
+    if re.search(r"\b(?:references|external links|bibliography|see also)\b", title_norm):
+        score *= 0.35
+
+    if re.search(r"\b(?:accepted answer|confirmed fix|solved by|verified solution|status: confirmed/accepted)\b", content_norm):
+        score += 5.0
+    if re.search(r"\bsignatures?\b", content_norm[:110]) and "signature" not in terms:
+        score *= 0.3
+    if ev["kind"] == "section" and re.search(
+        r"\b(?:previous|prev)\b.{0,90}\bnext\b|supported versions:", content_norm, re.S
+    ):
+        score *= 0.25
     # Gentle kind hint only when lexical match already exists.
     if score > 0:
         if wants_table and ev["kind"] == "table":
-            score += 0.6
+            score += 3.0
         if wants_chart and ev["kind"] == "chart":
             score += 0.6
 
@@ -1327,9 +1371,25 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
 
     clean_query = (query or "").strip()
     if clean_query and slices:
-        terms = query_terms(clean_query)
-        phrases = extract_query_phrases(clean_query)
-        entities = extract_entities(clean_query)
+        # Page names and citation numbers help locate a document, but inside it
+        # they bias the ranking towards mastheads and navigation.
+        focus = re.sub(r"\b(?:RFC|PEP)[- #]*\d+\b", " ", clean_query, flags=re.I)
+        page_title = re.split(r" - Wikipedia$|\s+[|]\s+", document.get("title", ""))[0]
+        if len(page_title.split()) >= 2:
+            focus = re.sub(re.escape(page_title), " ", focus, flags=re.I)
+        # Strip product/version prefixes repeated in documentation navigation.
+        prefix = re.match(r"^\s*[\w.-]+\s+\d+(?:\.\d+)*\b", focus)
+        if prefix and prefix[0].strip().lower() in page_title.lower().replace(": documentation:", ""):
+            focus = focus[prefix.end():]
+        if document["url"].lower().endswith(".pdf"):
+            focus = re.sub(r"\b(?:[\w&-]+\s+)(?:inc|corporation|corp|company|ltd)\b\.?", " ", focus, flags=re.I)
+            focus = re.sub(r"\b(?:FY\s*\d{4}|(?:form\s+)?10-?k)\b", " ", focus, flags=re.I)
+        focus = re.sub(r"\b\d+\s+(?:U\.?\s*S\.?|F\.?\s*(?:2d|3d|4th)?)\s+\d+\b", " ", focus, flags=re.I)
+        if not query_terms(focus):
+            focus = clean_query
+        terms = query_terms(focus)
+        phrases = extract_query_phrases(focus)
+        entities = extract_entities(focus)
         wants_table = bool(_TABLE_QUERY_RE.search(clean_query))
         wants_chart = bool(_CHART_QUERY_RE.search(clean_query))
 
@@ -1350,6 +1410,8 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
         total_docs = len(slices)
         avg_len = sum(doc_lens) / max(1, total_docs)
 
+        release_query = re.search(r"\b(?:releases?|released|versions?|changelog|stable)\b", clean_query, re.I)
+        cutoff = extract_iso_date(clean_query)
         scored: list[tuple[float, int, Evidence]] = []
         for idx, ev in enumerate(slices):
             check_deadline(deadline)
@@ -1364,6 +1426,14 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
                 total_docs=total_docs,
                 avg_len=avg_len,
             )
+            if release_query:
+                published = extract_iso_date(ev["title"]) or extract_iso_date(ev["content"][:180])
+                if published and cutoff and published > cutoff:
+                    sc *= 0.05
+                elif published and re.search(r"\d+\.\d+", ev["title"]):
+                    sc += 8
+                if re.search(r"\b(?:recent news|latest news|related posts)\b", ev["title"], re.I):
+                    sc *= 0.1
             scored.append((sc, idx, ev))
         # Sort by descending score, then original source order for strict determinism.
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -1372,8 +1442,9 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
         ordered = slices
 
     truncated_count = False
-    if len(ordered) > MAX_OUTLINE_ITEMS:
-        ordered = ordered[:MAX_OUTLINE_ITEMS]
+    limit = 20 if clean_query else MAX_OUTLINE_ITEMS
+    if len(ordered) > limit:
+        ordered = ordered[:limit]
         truncated_count = True
 
     outline: list[dict[str, Any]] = [
@@ -1390,7 +1461,7 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
     if truncated_count:
         warnings = merge_warnings(
             warnings,
-            [{"code": "partial", "detail": "Outline truncated to 200 entries."}],
+            [{"code": "partial", "detail": f"Showing the top {limit} of {len(slices)} entries."}],
         )
 
     # Reserve byte budget for a truncation warning before trimming tail entries.

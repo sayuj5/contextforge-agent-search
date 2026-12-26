@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import json
 import time
 from collections import OrderedDict
 
@@ -16,10 +17,7 @@ def make_access_scope(account: Account | None) -> str:
     """Compute an isolated cache namespace key for anonymous or authenticated access."""
     if account is None:
         return "anon"
-    raw = (
-        f"{account['login_url']}|{account['username']}|"
-        f"{account['password']}|{account['cookie']}"
-    ).encode()
+    raw = json.dumps(account, sort_keys=True, separators=(",", ":")).encode()
     return f"acct:{hashlib.sha256(raw).hexdigest()[:24]}"
 
 

@@ -35,10 +35,14 @@ _TRACKING_PARAMS = {
     "utm_content",
     "fbclid",
     "gclid",
-    "ref",
 }
 
 _HIGH_AUTHORITY_DOMAINS: dict[str, float] = {
+    "static.case.law": 0.94,
+    "rfc-editor.org": 0.95,
+    "iana.org": 0.96,
+    "peps.python.org": 0.95,
+    "annualreports.com": 0.88,
     "docs.python.org": 0.95,
     "fastapi.tiangolo.com": 0.95,
     "developer.mozilla.org": 0.95,
@@ -61,15 +65,21 @@ _LOW_TRUST_INDICATORS = ("free-download", "click-here", "seo-", "spam", "coupon"
 
 _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "developer": ("docs", "documentation", "api", "reference", "sdk", "guide", "tutorial", "github", "specification"),
-    "engineer": ("architecture", "implementation", "benchmark", "docs", "api", "github", "system", "rfc", "protocol"),
-    "finance": ("financial", "revenue", "earnings", "10-k", "10-q", "sec", "fiscal", "quarter", "margin", "guidance", "balance", "ebitda", "investor"),
-    "security": ("security", "cve", "owasp", "vulnerability", "advisory", "auth", "ssrf", "injection", "nist"),
+    "engineer": ("architecture", "implementation", "benchmark", "docs", "api", "github", "system", "rfc", "protocol", "runtime", "limits", "timeout", "memory", "quota"),
+    "finance": ("financial", "revenue", "earnings", "10-k", "10-q", "sec", "fiscal", "quarter", "margin", "guidance", "balance", "ebitda", "investor", "billing", "pricing", "cost", "budget", "discount", "fees"),
+    "security": ("security", "cve", "owasp", "vulnerability", "advisory", "auth", "ssrf", "injection", "nist", "tenant", "isolation", "sandbox", "encryption", "permissions"),
     "researcher": ("paper", "study", "arxiv", "analysis", "dataset", "benchmark", "journal", "survey", "wikipedia"),
     "analyst": ("report", "metrics", "data", "comparison", "statistics", "market", "benchmark", "quarterly", "forecast"),
+    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density"),
+    "education": ("school", "student", "education", "enrollment", "district", "teacher"),
+    "relief": ("emergency", "relief", "disaster", "aid", "shelter", "evacuation", "supplies"),
     "legal": ("policy", "compliance", "regulation", "terms", "license", "gdpr", "law", "gov"),
 }
 
 _ROLE_SYNONYMS: dict[str, str] = {
+    "engineering": "engineer",
+    "educator": "education",
+    "urban planning": "planner",
     "software engineer": "engineer",
     "backend engineer": "engineer",
     "systems engineer": "engineer",
@@ -169,6 +179,9 @@ def _resolve_role_keywords(role: str | None) -> tuple[str, ...]:
     for phrase, canonical in _ROLE_SYNONYMS.items():
         if phrase in role_lower:
             return _ROLE_KEYWORDS[canonical]
+    for token in role_lower.split():
+        if token in _ROLE_KEYWORDS:
+            return _ROLE_KEYWORDS[token]
     return ()
 
 
@@ -185,7 +198,8 @@ def _role_alignment(role: str | None, url: str, title: str, snippet: str) -> flo
         return min(1.0, 0.4 + 0.6 * overlap)
 
     haystack = f"{url} {title} {snippet}".lower()
-    hits = sum(1 for kw in keywords if kw in haystack)
+    words = set(re.findall(r"[\w-]+", haystack))
+    hits = sum(1 for kw in keywords if kw in words)
     return min(1.0, 0.35 + 0.16 * hits)
 
 
@@ -248,6 +262,8 @@ async def rank(
         return []
 
     query_tokens = _tokenize(query)
+    # Dated release notes have an explicit chronological order.
+    chronological = re.search(r"\b(?:release[ds]?|newest|latest|versions?|changelog)\b", query, re.I)
     phrases = _extract_phrases(query)
     bm25_docs = [
         _tokenize(f"{c['title']} {c['title']} {c['snippet']} {urlparse(c['url']).path}")
@@ -268,10 +284,20 @@ async def rank(
         # Gate non-lexical signals so unrelated pages cannot win on authority/freshness alone
         rel_gate = 1.0 if bm25 > 0.0 or phrase_bonus > 0.0 else 0.15
 
+        title_words = set(_tokenize(cand["title"]))
+        coverage = len(title_words.intersection(query_tokens)) / max(1, len(set(query_tokens)))
+        # A multi-word article title contained in the query is a strong topic match.
+        topic = cand["title"].removesuffix(" - Wikipedia").lower().strip()
+        title_match = len(topic.split()) >= 2 and topic in query.lower()
+        firsthand = re.search(r"\b(?:measured|methodology|test setup|raw data|reproducible|p99|latency|sample size)\b", haystack_lower)
+        comparison = bool(set(query_tokens) & {"faster", "performance", "fastest", "latency", "benchmark", "throughput"})
         combined = (
-            0.44 * bm25
+            0.34 * bm25
+            + 0.25 * coverage
+            + (0.18 if title_match else 0.0)
+            + (0.18 if comparison and firsthand else 0.0)
             + phrase_bonus
-            + rel_gate * (0.20 * auth + 0.18 * role_score + 0.18 * fresh)
+            + rel_gate * (0.20 * auth + 0.28 * role_score + 0.18 * fresh)
             - penalty
         )
         trust = round(max(0.0, min(1.0, 0.50 * auth + 0.25 * fresh + 0.25 * bm25 - penalty)), 3)
@@ -305,12 +331,17 @@ async def rank(
     # Deterministic sort invariant to candidate input order
     scored.sort(key=lambda item: (-round(item[0], 6), -item[3]["trust"], item[1]))
 
+    if chronological and all(row[3]["date"] for row in scored) and all(
+        "release" in row[3]["title"].lower() for row in scored
+    ):
+        scored.sort(key=lambda row: row[3]["date"], reverse=True)
+
     # Deduplicate only when BOTH normalized title AND snippet fingerprint match
     final_results: list[SearchResult] = []
     seen_title_snippet: set[tuple[str, str]] = set()
     for _, _, snippet, res in scored:
         title_key = " ".join(_tokenize(res["title"]))
-        snippet_key = " ".join(_tokenize(snippet)[:12])
+        snippet_key = " ".join(_tokenize(snippet))
         dedup_pair = (title_key, snippet_key)
         if title_key and dedup_pair in seen_title_snippet:
             continue

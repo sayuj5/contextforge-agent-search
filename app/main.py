@@ -15,12 +15,14 @@ from app.models.document import EngineError
 from app.models.responses import ErrorDetail, ErrorResponse
 from app.routes.api import router as api_router
 from app.security import redact_secrets
-from app.services import crawler_service
+from app.services import crawler_service, orchestrator
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# HTTPX's default INFO record includes the entire query string.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("contextforge")
 
 _ERROR_STATUS_MAP: dict[str, int] = {
@@ -36,6 +38,7 @@ async def lifespan(_app: FastAPI):
     """Manage startup and graceful crawler shutdown."""
     logger.info("ContextForge starting on %s:%s", settings.host, settings.port)
     yield
+    await orchestrator.close_pending_reports()
     await crawler_service.close_crawler()
     logger.info("ContextForge shutdown complete")
 

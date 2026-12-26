@@ -19,6 +19,7 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 
 from app.models.document import Account, Candidate, EngineError, Page
+from app.services.pdf_reader import MAX_PDF_BYTES, extract_pdf
 from app.utils.url_utils import PublicNetwork, checked_url, origin
 
 MAX_BYTES = 4 * 1024 * 1024
@@ -52,6 +53,13 @@ _TRANSIENT = (
 
 def _unsupported() -> EngineError:
     return EngineError("unsupported", "Unsupported or incomplete source content.")
+
+
+class LoginRequired(EngineError):
+    """Source explicitly requested authentication."""
+
+    def __init__(self) -> None:
+        super().__init__("blocked", "Sign in to access this content.")
 
 
 def _blocked() -> EngineError:
@@ -127,6 +135,8 @@ async def close_crawler() -> None:
 
 
 async def _read(response: httpx.Response) -> bytes:
+    mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    limit = MAX_PDF_BYTES if mime == "application/pdf" else MAX_BYTES
     encoding = response.headers.get("content-encoding", "identity").lower()
     if encoding not in {"identity", "gzip", "deflate"}:
         raise _unsupported()
@@ -137,20 +147,20 @@ async def _read(response: httpx.Response) -> bytes:
     total = 0
     # MockTransport also accepts already buffered responses.
     if response.is_stream_consumed:
-        if len(response.content) > MAX_BYTES:
+        if len(response.content) > limit:
             raise _unsupported()
         return response.content
     async for chunk in response.aiter_raw():
         total += len(chunk)
-        if total > MAX_BYTES:
+        if total > limit:
             raise _unsupported()
         if decoder:
             try:
-                chunk = decoder.decompress(chunk, MAX_BYTES + 1 - len(body))
+                chunk = decoder.decompress(chunk, limit + 1 - len(body))
             except zlib.error:
                 raise _unsupported() from None
         body.extend(chunk)
-        if len(body) > MAX_BYTES:
+        if len(body) > limit:
             raise _unsupported()
     if decoder and (not decoder.eof or decoder.unused_data):
         raise _unsupported()
@@ -210,7 +220,8 @@ class _Session:
             remaining = self.deadline - monotonic() - 0.3
             if remaining <= 0:
                 raise TimeoutError
-            timeout = min(remaining, 6.0)
+            # Restarting a slow streamed report at six seconds discards all received bytes.
+            timeout = remaining if httpx.URL(url).path.lower().endswith(".pdf") else min(remaining, 6.0)
             req = self._build(url, data, timeout)
             retry = data is None and not attempt and remaining > 1
             try:
@@ -225,7 +236,9 @@ class _Session:
                             self.cookies.extract_cookies(response)
                         if status in {301, 302, 303, 307, 308}:
                             return checked_url(response.headers.get("location", ""), url), status
-                        if status in {401, 403, 407, 429, 451}:
+                        if status == 401:
+                            raise LoginRequired()
+                        if status in {403, 407, 429, 451}:
                             raise _blocked()
                         if status in {404, 410}:
                             raise EngineError("not_found", "Source not found.")
@@ -333,6 +346,10 @@ def _fields(form: Tag) -> list[tuple[str, str]]:
 async def _submit(session: _Session, url: str, form: Tag, values: dict[str, str]) -> _Resource:
     target = checked_url(form.get("action") or url, url)
     method = form.get("method", "get").lower()
+    original, destination = httpx.URL(url), httpx.URL(target)
+    if (method == "get" and original.path == destination.path and not destination.query
+            and origin(url) == origin(target)):
+        target = str(destination.copy_with(query=original.query))
     fields = [(k, v) for k, v in _fields(form) if k not in values]
     fields.extend(values.items())
     filled = {name for name, value in fields if value}
@@ -403,7 +420,7 @@ async def _start(
     return session, resource
 
 
-_CARD = "article, .result, .search-result, .result-card, [data-result], .results li, #results li, .search-results li"
+_CARD = "article, .result, .search-result, .result-card, main .card, main li:has(> a[href]), [data-result], .results li, #results li, .search-results li"
 _LINKS = ".results a[href], #results a[href], .search-results a[href], [role=listitem] a[href], main li a[href], main h2 a[href], main h3 a[href]"
 _EMPTY = re.compile(
     r"\b(?:no (?:matching )?(?:results|matches|documents)|nothing found|0 results)\b", re.I
@@ -472,7 +489,7 @@ def _results(resource: _Resource, soup: BeautifulSoup | None) -> list[Candidate]
         )
         if not link or set(link.get("rel", [])) & {"next", "prev", "home", "help"}:
             continue
-        desc = card.select_one(".snippet, [data-snippet], .description, p")
+        desc = card.select_one(".snippet, [data-snippet], .description, .summary, .excerpt, p")
         heading = link.select_one("h1, h2, h3") or link
         item = _candidate(
             resource.url,
@@ -521,7 +538,7 @@ def _html(resource: _Resource) -> tuple[str, BeautifulSoup]:
         raise _unsupported()
     soup = _dom(html)
     if soup.select_one("form input[type=password]") and not soup.select_one("article, .result"):
-        raise _blocked()
+        raise LoginRequired()
     return html, soup
 
 
@@ -540,6 +557,10 @@ def _needs_render(soup: BeautifulSoup, search=False) -> str | None:
         return None
     if any(_MORE.fullmatch(_text(t)) for t in soup.select("button:not([disabled])")):
         return "replies"
+    count = re.search(r"\b([1-9]\d*)\s+(?:repl(?:y|ies)|comments?)\b", _text(soup), re.I)
+    if count and not soup.select_one(".reply, .comment, [data-reply], [data-comment-id]"):
+        if not soup.select_one("#replies p, .replies p, #comments p, .comments p, article + article"):
+            return "replies"
     for area in soup.select(_REPLIES):
         if not _text(area) or re.match(r"loading\b", _text(area), re.I):
             return "replies"
@@ -660,7 +681,7 @@ async def _render(session: _Session, resource: _Resource, soup: BeautifulSoup, k
                 arg={
                     "kind": kind,
                     "original": _text(main),
-                    "replies": _REPLIES + ", .reply, .comment, [data-reply]",
+                    "replies": _REPLIES + ", .reply, .comment, [data-reply], article, [data-comment-id]",
                     "links": _LINKS + ", article a, .result a, .search-result a, [data-result] a",
                 },
                 timeout=4000,
@@ -716,6 +737,10 @@ async def discover(
 async def fetch_page(*, url: str, account: Account | None, deadline: float) -> Page:
     async with _budget(deadline):
         session, resource = await _start(url, account, deadline)
+        if resource.mime == "application/pdf" or resource.body.startswith(b"%PDF-"):
+            html = await extract_pdf(resource.body, deadline)
+            return Page(url=url, final_url=resource.url, html=html, text=_text(_dom(html)),
+                        date=None, rendered=False, warnings=[])
         html, soup = _html(resource)
         rendered = False
         warnings = []
@@ -738,6 +763,8 @@ async def fetch_page(*, url: str, account: Account | None, deadline: float) -> P
         text = _text(soup.find("main") or soup.body or soup)
         if not text:
             raise _unsupported()
+        if re.search(r"\b(?:sign in|log in|login) (?:is required )?to (?:view|see|read|access|continue)\b", text, re.I):
+            warnings.append({"code": "login_required", "detail": "The source restricts some content to signed-in users."})
         return Page(
             url=url,
             final_url=resource.url,

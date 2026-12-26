@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import os
 import time
 
 from app.config import (
@@ -26,6 +29,42 @@ from app.services.cache import document_cache, make_access_scope
 from app.services.discovery import public_discover
 from app.services.freshness import check_outdated_warning
 from app.services.ranking import rank
+
+_report_tasks: dict[str, asyncio.Task] = {}
+_logger = logging.getLogger(__name__)
+
+
+def _metrics(operation: str, count: int, warnings: int = 0) -> None:
+    """Optional counters only, never URLs, queries, evidence, or account data."""
+    if os.getenv("CONTEXTFORGE_DIAGNOSTICS") == "1":
+        _logger.warning("retrieval operation=%s count=%d warnings=%d", operation, count, warnings)
+
+
+async def close_pending_reports() -> None:
+    pending = list(_report_tasks.values())
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    _report_tasks.clear()
+
+
+async def _prepare_report(url: str, deadline: float) -> None:
+    """Warm at most two anonymous archive documents across find and inspect."""
+    if len(_report_tasks) >= 2 or url in _report_tasks or deadline - time.monotonic() < 2:
+        return
+
+    async def prepare():
+        try:
+            await _fetch_document(url=url, account=None, deadline=deadline + 10)
+        except (EngineError, TimeoutError):
+            # Inspect can retry a failed download within its own budget.
+            pass
+        finally:
+            _report_tasks.pop(url, None)
+
+    task = asyncio.create_task(prepare())
+    _report_tasks[url] = task
+    await asyncio.wait([task], timeout=max(0, deadline - time.monotonic() - 1.0))
 
 
 def _make_deadline(deadline: float | None) -> float:
@@ -92,10 +131,30 @@ async def run_find(
 
     if _json_byte_size(response) > MAX_FIND_RESPONSE_BYTES:
         raise EngineError("internal", "Find response exceeds maximum byte limit.")
+    _metrics("site_search" if req.source else "public_search", len(response.results))
+    if (
+        req.source is None
+        and req.account is None
+        and len(items) == 1
+        and items[0].url.startswith("https://www.annualreports.com/HostedData/")
+        and items[0].url.lower().endswith(".pdf")
+    ):
+        await _prepare_report(items[0].url, active_deadline)
     return response
 
 
 async def get_or_fetch_document(
+    *,
+    url: str,
+    account: Account | None,
+    deadline: float,
+) -> Document:
+    if account is None and (pending := _report_tasks.get(url)):
+        await asyncio.wait([pending], timeout=max(0, deadline - time.monotonic() - 1.0))
+    return await _fetch_document(url=url, account=account, deadline=deadline)
+
+
+async def _fetch_document(
     *,
     url: str,
     account: Account | None,
@@ -138,11 +197,17 @@ async def run_inspect(
     active_deadline = _make_deadline(deadline)
     internal_account: Account | None = req.account.to_internal() if req.account else None
 
-    doc = await get_or_fetch_document(
-        url=req.url,
-        account=internal_account,
-        deadline=active_deadline,
-    )
+    try:
+        doc = await get_or_fetch_document(
+            url=req.url,
+            account=internal_account,
+            deadline=active_deadline,
+        )
+    except crawler_service.LoginRequired:
+        _metrics("login_required", 0, 1)
+        return InspectResponse(
+            outline=[], warnings=[{"code": "login_required", "detail": "Sign in to access this content."}]
+        )
     payload = await inspection_service.make_outline(
         document=doc,
         query=req.query,
@@ -159,6 +224,7 @@ async def run_inspect(
     if _json_byte_size(response) > MAX_INSPECT_RESPONSE_BYTES:
         raise EngineError("internal", "Inspect response exceeds maximum byte limit.")
 
+    _metrics("outline", len(response.outline), len(response.warnings))
     return response
 
 
@@ -185,4 +251,5 @@ async def run_open(
     response = OpenResponse.model_validate(payload)
     if _json_byte_size(response) > MAX_OPEN_RESPONSE_BYTES:
         raise EngineError("internal", "Open response exceeds maximum byte limit.")
+    _metrics("open_chars", len(response.content), len(response.warnings))
     return response

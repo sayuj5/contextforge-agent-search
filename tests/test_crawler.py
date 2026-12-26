@@ -306,7 +306,9 @@ async def test_anonymous_session_cookie_isolation(isolate):
 
 async def test_public_dns_policy(monkeypatch):
     import socket
+
     import httpcore
+
     from app.utils.url_utils import PublicNetwork
 
     answers = ["93.184.216.34", "127.0.0.1"]
@@ -478,6 +480,7 @@ async def test_static_and_degraded(isolate, monkeypatch):
 
 async def test_chromium(isolate):
     from pathlib import Path
+
     from playwright.async_api import async_playwright
 
     async with async_playwright() as driver:

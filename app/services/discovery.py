@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import re
 import time
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
 from app.models.document import Candidate, EngineError
 from app.security import validate_url_async
+from app.services import catalogs
+from app.services.crawler_service import USER_AGENT
+from app.utils.text_processing import query_terms
 
-_USER_AGENT = "ContextForge/0.1 (+https://github.com/sayuj5/contextforge-agent-search)"
+logger = logging.getLogger(__name__)
 
 
 def _remaining_seconds(deadline: float | None) -> float:
@@ -21,7 +26,7 @@ def _remaining_seconds(deadline: float | None) -> float:
     rem = deadline - time.monotonic()
     if rem <= 0:
         raise EngineError("internal", "Search deadline exceeded before discovery could run.")
-    return min(rem, 10.0)
+    return min(rem, 13.0)
 
 
 def _extract_ddg_target(href: str) -> str | None:
@@ -106,11 +111,11 @@ async def _search_wikipedia(
         title = str(item.get("title", "")).strip()
         if not title:
             continue
-        slug = title.replace(" ", "_")
+        slug = quote(title.replace(" ", "_"), safe="()_,-")
         url = f"https://en.wikipedia.org/wiki/{slug}"
         raw_snippet = str(item.get("snippet", ""))
         snippet = " ".join(BeautifulSoup(raw_snippet, "lxml").get_text(" ", strip=True).split())
-        timestamp = str(item.get("timestamp", ""))[:10] or None
+        timestamp = None  # Last edit time is not the publication date.
         try:
             safe_url = await validate_url_async(url)
         except EngineError:
@@ -124,6 +129,49 @@ async def _search_wikipedia(
             }
         )
     return candidates
+
+
+def _focus(query: str) -> str:
+    """Shorten long natural-language questions for full-text search recall."""
+    words = [
+        w
+        for w in query_terms(query)
+        if w
+        not in {
+            "according",
+            "what",
+            "which",
+            "who",
+            "where",
+            "when",
+            "list",
+            "find",
+            "provide",
+            "give",
+            "report",
+            "number",
+            "first",
+            "second",
+            "please",
+            "cite",
+            "source",
+            "state",
+            "table",
+            "official",
+            "total",
+            "how",
+            "many",
+            "does",
+            "did",
+            "were",
+        }
+    ]
+    if len(words) > 4 and words[0].isdigit() and len(words[0]) == 4:
+        # Event names are frequently followed by a statistic and competitor.
+        for i, word in enumerate(words[1:6], 1):
+            if word in {"statistics", "results", "rankings", "standings", "population"} and i >= 3:
+                return " ".join(words[:i])
+    return " ".join(words[:5])
 
 
 async def public_discover(
@@ -141,23 +189,52 @@ async def public_discover(
         if any(tok in role_hint for tok in ("developer", "engineer")) and "docs" not in query.lower():
             effective_query = f"{query} documentation"
 
-    headers = {"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
-    candidates: list[Candidate] = []
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
-        tasks = [
-            _search_duckduckgo(client, effective_query, timeout),
-            _search_wikipedia(client, query, timeout),
+    end = time.monotonic() + timeout
+    # Never pass private URLs, account details or opaque handles to a search service.
+    if re.search(r"https?://|@\S+\.\w+|\S{45,}|(?:password|cookie|token)\s*[:=]", query, re.I):
+        return []
+    try:
+        async with asyncio.timeout(min(9.0, timeout * 0.75)):
+            primary = await catalogs.lookup(query, end)
+        if primary:
+            return primary
+    except (EngineError, TimeoutError, ValueError, KeyError, TypeError):
+        logger.debug("Public catalog unavailable")
+
+    remaining = end - time.monotonic()
+    if remaining <= 0.15:
+        return []
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
+    async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
+        calls = [
+            _search_wikipedia(client, query, remaining),
+            _search_duckduckgo(client, effective_query, min(3, remaining)),
         ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        focus = _focus(query)
+        if focus and focus != query.lower():
+            calls.append(_search_wikipedia(client, focus, remaining))
+        tasks = [asyncio.create_task(c) for c in calls]
+        try:
+            await asyncio.wait(tasks, timeout=remaining)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    for res in results:
-        if isinstance(res, list):
-            candidates.extend(res)
-
-    seen: set[str] = set()
-    deduped: list[Candidate] = []
-    for cand in candidates:
-        if cand["url"] not in seen:
-            seen.add(cand["url"])
-            deduped.append(cand)
-    return deduped
+    unique: dict[str, Candidate] = {}
+    for batch in results:
+        if isinstance(batch, list):
+            for candidate in batch:
+                unique.setdefault(candidate["url"], candidate)
+        else:
+            logger.debug("Public search unavailable (%s)", type(batch).__name__)
+    # Reduce incidental mentions when the main providers return weak matches.
+    terms = set(query_terms(query))
+    return [
+        item
+        for item in unique.values()
+        if not terms
+        or len(terms.intersection(query_terms(item["title"] + " " + item["snippet"])))
+        >= min(3, max(1, len(terms) // 3))
+    ]

@@ -1,25 +1,17 @@
-"""Joint integration tests for ContextForge (Member C).
-
-Clearly distinguishes test tiers:
-1. Component pipeline tests (run now): real `build_document`, `make_outline`,
-   `open_slice`, and `safety_service` against synthetic fixtures covering Cedar
-   and original variants of all eight practice scenarios.
-2. FastAPI app integration tests (skipped until B's `app.main` merges): actual
-   FastAPI routes, real parser, real ranking, mocked network boundary.
-3. Browser-backed test (skipped unless A's `crawler_service` and Playwright
-   Chromium are available).
-"""
+"""Component and end-to-end tests, with intercepted HTTP and local Chromium."""
 
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 
+from app.main import app
 from app.models.document import EngineError, Page
+from app.services import crawler_service
 from app.services.extraction_service import open_slice
 from app.services.inspection_service import build_document, make_outline
 from app.utils.text_processing import (
@@ -31,9 +23,6 @@ from app.utils.text_processing import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "evidence"
-HAS_APP_MAIN = importlib.util.find_spec("app.main") is not None
-HAS_CRAWLER = importlib.util.find_spec("app.services.crawler_service") is not None
-HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
 
 
 def _deadline(seconds: float = 15.0) -> float:
@@ -195,21 +184,53 @@ async def test_pipeline_practice_scenarios_a2_05_to_hfv01() -> None:
     assert "2026-08-31" in opened["content"]
 
 
-@pytest.mark.skipif(
-    not HAS_APP_MAIN,
-    reason="Waiting for Member B (Sayuj) to merge app.main FastAPI application for end-to-end route tests.",
-)
 @pytest.mark.asyncio
-async def test_fastapi_end_to_end_cedar_and_error_contracts() -> None:
-    """Placeholder activated automatically once B merges app.main (mocked network boundary)."""
-    pytest.skip("Wire mocked crawler/search providers once B's app.main contract commit is merged.")
+async def test_fastapi_end_to_end_cedar_and_error_contracts(monkeypatch) -> None:
+    def serve(request):
+        if request.url.path == "/search":
+            return httpx.Response(200, json={"results": [
+                {"url": "/ferry", "title": "Cedar ferry", "snippet": "Weekend departures"}
+            ]})
+        assert request.url.path == "/ferry"
+        return httpx.Response(200, html=(FIXTURES / "cedar_ferry.html").read_text(encoding="utf8"))
+
+    monkeypatch.setattr(crawler_service, "_transport", httpx.MockTransport(serve))
+    base = {"contract": "agent-search/1", "query": "Cedar weekend departures"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as client:
+        result = await client.post("/find", json={
+            **base, "role": None, "freshness": None, "source": {"search_url": "https://example.org/search"}
+        })
+        url = result.json()["results"][0]["url"]
+        info = await client.post("/inspect", json={**base, "url": url})
+        key = info.json()["outline"][0]["slice_id"]
+        payload = {"contract": base["contract"], "url": url, "slice_id": key}
+        evidence = await client.post("/open", json=payload)
+        assert "Sat 09:15" in evidence.json()["content"]
+        missing = await client.post("/open", json={**payload, "slice_id": "bad-id"})
+        assert missing.status_code == 404 and missing.json()["error"]["code"] == "not_found"
 
 
-@pytest.mark.skipif(
-    not (HAS_CRAWLER and HAS_PLAYWRIGHT),
-    reason="Optional browser-backed test requires Member A's crawler_service and Playwright Chromium.",
-)
 @pytest.mark.asyncio
-async def test_browser_backed_rendered_forum_recovery() -> None:
-    """Optional real browser test coordinated with Member A when Playwright is available."""
-    pytest.skip("Run manually with Member A against a local HTTP test fixture serving a JS-rendered shell.")
+async def test_browser_backed_rendered_forum_recovery(monkeypatch) -> None:
+    from playwright.async_api import async_playwright
+
+    async with async_playwright() as driver:
+        if not (Path(driver.chromium.executable_path).exists()
+                or Path("C:/Program Files/Google/Chrome/Application/chrome.exe").exists()):
+            pytest.skip("Chromium is not installed")
+
+    def serve(request):
+        assert request.url.path == "/dynamic"
+        return httpx.Response(200, html="""<main><p>Status: 1 reply</p>
+        <div id="replies"></div><script>
+        setTimeout(() => document.getElementById("replies").innerHTML =
+          '<article class="reply"><p>Confirmed repair: replace filter</p></article>', 110);
+        </script></main>""")
+
+    monkeypatch.setattr(crawler_service, "_transport", httpx.MockTransport(serve))
+    page = await crawler_service.fetch_page(url="https://example.org/dynamic", account=None, deadline=_deadline())
+    assert page["rendered"]
+    doc = await build_document(page=page, deadline=_deadline())
+    response = await make_outline(document=doc, query="confirmed repair", deadline=_deadline())
+    opened = await open_slice(document=doc, slice_id=response["outline"][0]["slice_id"], deadline=_deadline())
+    assert "replace filter" in opened["content"]
