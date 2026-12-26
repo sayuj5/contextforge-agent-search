@@ -139,6 +139,8 @@ flowchart LR
 
 ## 9. Local Setup
 
+### Backend (Python 3.11+)
+
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -147,12 +149,36 @@ copy .env.example .env
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8787
 ```
 
-## 10. Testing
+### Frontend (Node.js 22+)
+
+The Vite + React + TypeScript UI lives in `frontend/` and proxies `/api/*` to `http://127.0.0.1:8787` (stripping the `/api` prefix).
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q tests/test_team_api.py
-.\.venv\Scripts\python.exe -m pytest -q -rs
+cd frontend
+npm ci
+npm run dev
+```
+
+- **Environment variable:** `VITE_API_BASE_URL` (defaults to `/api` when omitted).
+- **Production build:** `npm run build` (outputs to `frontend/dist/`).
+
+## 10. Testing
+
+### Backend
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\ruff.exe check app tests scripts
+```
+
+### Frontend
+
+```powershell
+cd frontend
+npm run lint
+npx tsc --noEmit
+npm run test
+npm run build
 ```
 
 ## 11. Demo Instructions (3-Minute Demo)
