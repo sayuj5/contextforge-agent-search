@@ -19,6 +19,7 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 
 from app.models.document import Account, Candidate, EngineError, Page
+from app.services import filings
 from app.services.pdf_reader import MAX_PDF_BYTES, extract_pdf
 from app.utils.url_utils import PublicNetwork, checked_url, origin
 
@@ -806,6 +807,9 @@ async def discover(
 
 async def fetch_page(*, url: str, account: Account | None, deadline: float) -> Page:
     async with _budget(deadline):
+        if account is None and (table := filings.prepared(url)):
+            return Page(url=url, final_url=url, html=f"<main>{table}</main>", text="", date=None,
+                        rendered=False, warnings=[{"code": "partial", "detail": "Selected financial statement tables."}])
         session, resource = await _start(url, account, deadline)
         if resource.mime == "application/pdf" or resource.body.startswith(b"%PDF-"):
             html = await extract_pdf(resource.body, deadline)
@@ -814,6 +818,10 @@ async def fetch_page(*, url: str, account: Account | None, deadline: float) -> P
         html, soup = _html(resource)
         rendered = False
         warnings = []
+        if url.startswith(f"{filings.BASE}/") and "/sec-reports-10k/" in url:
+            if table := filings.statement_html(soup):
+                return Page(url=url, final_url=resource.url, html=f"<main>{table}</main>", text="", date=None,
+                            rendered=False, warnings=[{"code": "partial", "detail": "Selected financial statement tables."}])
         kind = _needs_render(soup)
         if kind:
             try:

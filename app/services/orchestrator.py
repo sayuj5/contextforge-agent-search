@@ -155,7 +155,9 @@ async def run_find(
         req.source is None
         and req.account is None
         and len(items) == 1
-        and items[0].url.startswith("https://www.annualreports.com/HostedData/")
+        and items[0].url.startswith(
+            ("https://www.annualreports.com/HostedData/", "https://companiesmarketcap.com/annual-reports/")
+        )
         and items[0].url.lower().endswith(".pdf")
     ):
         await _prepare_report(items[0].url, active_deadline)
@@ -242,6 +244,17 @@ async def run_inspect(
             response.outline = [first]
         else:
             response.outline = response.outline[:5]
+            if re.search(
+                r"\b(?:release[sd]?|initial|versions?|lts|stable|feature series)\b", req.query, re.I
+            ):
+                lead = next((ev for ev in doc["slices"] if ev["slice_id"] == first.slice_id), None)
+                if (
+                    lead
+                    and lead["date"]
+                    and len(lead["content"]) < 360
+                    and "release" in lead["title"].lower()
+                ):
+                    response.outline = [first]
             for row in response.outline:
                 row.title = truncate_at_boundary(row.title, 84)
         # Keep real access and safety warnings. A ranked subset is expected

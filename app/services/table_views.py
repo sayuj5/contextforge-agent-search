@@ -16,8 +16,8 @@ from app.utils.text_processing import (
     truncate_at_boundary,
 )
 
-_PART = re.compile(r"tbl-(\d+)_p\d+-[0-9a-f]+")
-_VIEW = re.compile(r"rows/(\d{1,10})/(\d{1,6}(?:,\d{1,6}){0,5})/[0-9a-f]{16}")
+_PART = re.compile(r"tbl-(\d+)(?:_p\d+)?-[0-9a-f]+")
+_VIEW = re.compile(r"rows/(\d{1,10})/(\d{1,6}(?:,\d{1,6}){0,7})/[0-9a-f]{16}")
 
 
 def _table(document: Document, group: str):
@@ -95,6 +95,7 @@ def focused_rows(document: Document, first_id: str, query: str) -> Evidence | No
     normalized = " " + " ".join(tokenize_for_search(query)) + " "
     exact = []
     financial = any(line.startswith("| Item |") for line in headers)
+    resource_table = any(re.match(r"\| (?:resource|feature|cpus?) \|", line, re.I) for line in headers)
     hits = []
     for ev, row in rows:
         if has_live_instruction(ev):
@@ -108,8 +109,12 @@ def focused_rows(document: Document, first_id: str, query: str) -> Evidence | No
             # A printed note reference can share the label column. Keep
             # the letter in the returned evidence, omit it only for matching.
             cells = [re.sub(r"\s+[A-Z]$", "", cells[0].strip())]
+        elif resource_table:
+            # Long quota descriptions often repeat the product name. They
+            # should not cause a generic product query to select a single row.
+            cells = cells[:1]
         else:
-            cells = cells[:3]
+            cells = [c for c in cells[:3] if len(c) <= 100]
         labels = set(tokenize_for_search(" ".join(cells)))
         hits.append({t for t in terms & (labels - context) if len(t) >= 3 and not t.isdigit()})
         for cell in cells:
@@ -137,6 +142,9 @@ def focused_rows(document: Document, first_id: str, query: str) -> Evidence | No
         # A partial label can be less specific, e.g. several amounts ending in "net".
         best = max(len(hits[i]) for i in relevant)
         relevant = [i for i in relevant if len(hits[i]) >= max(1, best - 1)]
+    if not relevant and resource_table and len(rows) <= 8 and sum(len(line) for _, line in rows) <= 900:
+        if not any(has_live_instruction(ev) for ev, _ in rows):
+            return _view(document, part[1], table, list(range(len(rows))))
     if not 1 <= len(relevant) <= 6:
         return None
     return _view(document, part[1], table, relevant)

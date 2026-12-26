@@ -294,7 +294,9 @@ async def public_discover(
     if re.search(r"https?://|@\S+\.\w+|\S{45,}|(?:password|cookie|token)\s*[:=]", query, re.I):
         return []
     try:
-        async with asyncio.timeout(min(9.0, timeout * 0.75)):
+        async with asyncio.timeout(
+            max(0.1, timeout - 0.5) if catalogs._FINANCIAL.search(query) else min(9.0, timeout * 0.75)
+        ):
             primary = await catalogs.lookup(query, end, role=role)
         if primary:
             return primary

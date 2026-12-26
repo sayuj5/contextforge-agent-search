@@ -75,9 +75,14 @@ def refine_score(
             and re.search(r"\b(?:goals?|scored|conceded|standings)\b", q)
             and re.search(r"\bgf\b.*\bga\b", header)
         ):
-            score += 35 if "final result" in header or "ranking" in title else 12
+            score += 90 if "final result" in header or "ranking" in title else 12
         if keys and re.search(r"\b(?:medals?|bronze|silver|gold)\b", q) and "bronze" in header:
-            score += 18
+            if "net change" in header and "change" not in q:
+                score *= 0.05
+            elif "total" in header:
+                score += 50
+            else:
+                score += 18
         if keys and "population" in q and "population" in header:
             score += 12
         if keys and re.search(r"remov|replacement|storage|precision|reference|registry|assignment", q):
@@ -92,20 +97,36 @@ def refine_score(
             # Legal holdings frequently negate a premise in adjacent sentences.
             if re.search(r"\b(?:we hold|we conclude|we reject)\b", body):
                 score += 7
-    # Rank a holding over a recital of a party's claim. An ordered
-    # phrase match still works when the source negates part of the claim.
+    # A holding should address the claim within one sentence. Repeated
+    # generic opinion wording throughout a long paragraph is weak evidence.
     if "majority opinion" in title:
-        if re.search(r"\b(?:cannot|unless|no official|inherently|we conclude|we hold)\b", body):
-            score += 20
-        sequence = re.findall(r"\w+", q)
-        score += min(
-            27,
-            4
-            * sum(
-                len(a) > 2 and len(b) > 2 and f"{a} {b}" in body
-                for a, b in zip(sequence, sequence[1:], strict=False)
-            ),
-        )
+        sequence = [w.rstrip("s") for w in terms if len(w) >= 4]
+        pairs = set(zip(sequence, sequence[1:], strict=False))
+        strongest = 0.0
+        for sentence in re.split(r"(?<=[.!?])\s+", body):
+            tokens = [w.rstrip("s") for w in tokenize_for_search(sentence) if len(w) >= 4]
+            hits = set(tokens).intersection(sequence)
+            if len(hits) < 2:
+                continue
+            overlap = len(pairs.intersection(zip(tokens, tokens[1:], strict=False)))
+            proximity = 7 * len(hits) + 8 * overlap
+            if "not only" in sentence and "but" in sentence:
+                proximity += 12
+            if sentence.endswith("?") or re.search(
+                r"\b(?:plaintiffs?|defendants?|petitioners?|appellants?)\s+(?:contend|argue|claim|assert)\w*\b",
+                sentence,
+            ):
+                continue
+            if _HOLDING.search(sentence):
+                proximity += 20
+            strongest = max(strongest, proximity)
+        score += strongest
+        if re.search(r"\bwe (?:conclude|hold|decide) that\b", body) and not re.search(
+            r"to summarize|in sum|summary of", body
+        ):
+            score += 18
+        if re.search(r"\bmust be (?:accompanied|provided|given)|\bnot only\b.*\bbut\b", body):
+            score += 15
     if re.search(r"\b(?:conference|accepted|proceedings|submissions)\b", q):
         if re.search(r"(?:accepted\s+[\d,]+|[\d,]+\s+papers?\s+(?:were\s+)?accepted)", body):
             score += 34
@@ -133,11 +154,13 @@ def refine_score(
             score += 18
         if "cpu time" in body and "memory" in body:
             score += 20
+        if re.search(r"\| [^|\n]{0,32}memory[^|\n]{0,30}\|", body) and re.search(r"\d\s*(?:mb|gib)\b", body):
+            score += 35
     if "status: confirmed/accepted" in body:
         score += 35
     if "reply to:" in body and re.search(r"\b(?:worked|solved|fixed|resolved|confirmed)\b", body):
         score += 18
-    if re.search(r"deadline|admin|before|effective|migration", q) and re.search(
+    if re.search(r"\b(?:deadline|admins?|administrators?|migration)\b", q) and re.search(
         r"\b(?:deadline|must|no later than|by \w+ \d+|effective date)\b", body
     ):
         score += 12

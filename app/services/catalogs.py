@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 from bs4 import BeautifulSoup
 
 from app.models.document import Candidate, EngineError
+from app.services import filings
 from app.services.crawler_service import _budget, _Session
 from app.utils.text_processing import extract_iso_date, query_terms
 from app.utils.url_utils import checked_url
@@ -133,6 +134,30 @@ def _issuer_words(value: str) -> list[str]:
     return [w for w in re.findall(r"[a-z]{2,}", value.lower()) if w not in omit]
 
 
+async def _indexed_filing(query: str, year: str, deadline: float) -> list[Candidate]:
+    """Prefer a full filing. Some issuers publish their statements in an exhibit instead."""
+    directory = await _catalog(f"{filings.BASE}/?download=csv", deadline)
+    slug = filings.issuer(directory, query)
+    if not slug:
+        return []
+    label = slug.replace("-", " ").title()
+    for pdf in (False, True):
+        kind = "annual-reports" if pdf else "annual-reports-10k"
+        try:
+            index = await _catalog(f"{filings.BASE}/{slug}/{kind}/", deadline)
+            link = filings.filing_link(index, slug, year, pdf=pdf)
+            if not link:
+                continue
+            if not pdf:
+                # Only serve the filing as statement evidence if the table is present.
+                if not await filings.prepare(link, deadline, _read):
+                    continue
+            return [_item(link, f"{label} {year} " + ("Annual Report" if pdf else "Form 10-K"))]
+        except (EngineError, TimeoutError):
+            continue
+    return []
+
+
 async def _reports(query: str, deadline: float) -> list[Candidate]:
     years = re.findall(r"(?:19|20)\d{2}", query)
     words = _issuer_words(query)
@@ -144,6 +169,13 @@ async def _reports(query: str, deadline: float) -> list[Candidate]:
         return []
     fiscal = re.search(r"\b(?:FY|fiscal year)\s*((?:19|20)\d{2})", query, re.I)
     year = fiscal[1] if fiscal else max(years)
+    if not re.search(r"\b(?:cash flow|income statements?|statement of operations)\b", query, re.I):
+        try:
+            indexed = await _indexed_filing(query, year, deadline)
+            if indexed:
+                return indexed
+        except (TimeoutError, EngineError, ValueError):
+            pass
     search = _REPORTS + "/Companies?" + urlencode({"search": words[0]})
     index = BeautifulSoup(await _read(search, deadline), "lxml")
     choices = []
@@ -569,7 +601,12 @@ async def lookup(query: str, deadline: float, *, role: str | None = None) -> lis
         for name in _HISTORIES:
             if re.search(rf"\b{name}\b", query, re.I):
                 return await _release_history(name, query, deadline)
-    if re.search(r"\bpeps?\b|python .{0,30}proposal|proposal .{0,25}python", query, re.I):
+    if re.search(
+        r"\bpeps?\b|python .{0,30}proposal|proposal .{0,25}python|"
+        r"\bpython\b.{0,80}\b(?:generics?|type aliases|type alias|type parameters?)\b",
+        query,
+        re.I,
+    ):
         return await _peps(query, deadline)
     if re.search(r"\bpython\b", query, re.I):
         for name in re.findall(r"\b[a-z][a-z0-9_]*(?:\.[a-z_]\w*)*\b", query.lower()):

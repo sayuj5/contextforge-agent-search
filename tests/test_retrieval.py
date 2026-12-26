@@ -93,6 +93,8 @@ async def test_document_lookups_require_a_real_title(monkeypatch, query, path):
 
 async def test_annual_report_from_index(monkeypatch):
     async def read(url, deadline):
+        if "?download=csv" in url:
+            return "Name,Symbol\n"  # Exercise the secondary archive.
         if "/Companies?" in url:
             return '<a href="/Company/pine">Pine Inc.</a><a href="/Company/piner">Piner Co.</a>'
         assert url.endswith("/Company/pine")

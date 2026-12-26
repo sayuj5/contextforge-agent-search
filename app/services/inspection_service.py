@@ -890,8 +890,17 @@ def _extract_blocks_from_html(
             full_text = body_text
 
         base_title = force_title or _format_heading_title(buf_heading, fallback=doc_title or "Section")
+        # Keep version metadata separate from feature and compatibility prose.
+        dateline = _release_dateline(full_text)
+        if dateline and len(full_text) > 360:
+            lines = full_text.splitlines(keepends=True)
+            boundary = next((i + 1 for i, line in enumerate(lines[:4]) if extract_iso_date(line) == dateline), 0)
+            if boundary:
+                chunks = ["".join(lines[:boundary]).strip(), *_split_long_text("".join(lines[boundary:]))]
+            else:
+                chunks = _split_long_text(full_text)
         # Keep short normative sections intact across a paragraph boundary.
-        if re.match(r"^\d+(?:\.\d+)+\.", heading_text) and len(full_text) <= 2150:
+        elif re.match(r"^\d+(?:\.\d+)+\.", heading_text) and len(full_text) <= 2150:
             chunks = [full_text]
         else:
             chunks = _split_long_text(full_text)

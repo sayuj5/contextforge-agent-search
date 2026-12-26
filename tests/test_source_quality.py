@@ -257,3 +257,25 @@ async def test_same_query_different_publisher_pages():
     query = "compute service paid plan"
     assert "minimum charge" in (await evidence(body, query, "service/pricing/"))[0]
     assert "boundary enforced" in (await evidence(body, query, "service/security/"))[0]
+
+
+@pytest.mark.asyncio
+async def test_overall_table_beats_change_log():
+    html = """<main><table><caption>Changes by country</caption>
+    <tr><th>Team</th><th>Gold</th><th>Silver</th><th>Bronze</th><th>Net change</th></tr>
+    <tr><td>Lime</td><td>+1</td><td>0</td><td>-1</td><td>0</td></tr></table>
+    <table><caption>Standings</caption>
+    <tr><th>Team</th><th>Gold</th><th>Silver</th><th>Bronze</th><th>Total</th></tr>
+    <tr><td>Lime</td><td>5</td><td>1</td><td>2</td><td>8</td></tr></table></main>"""
+    text = (await evidence(html, "Lime medal table silver bronze"))[0]
+    assert "Total" in text and "Net change" not in text
+
+
+@pytest.mark.asyncio
+async def test_legal_summary_does_not_outrank_specific_rule():
+    html = (
+        '<article class="opinion" data-type="majority"><p>The plaintiffs contend that the notice can be oral.</p>'
+        "<p>We hold that notice must be accompanied by a written record.</p></article>"
+    )
+    text = (await evidence(html, "notice can be oral or must have written record"))[0]
+    assert "written record" in text and "plaintiffs" not in text
