@@ -7,7 +7,7 @@ import re
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
-from app.models import WarningItem
+from app.models.document import WarningItem
 
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _SLASH_DATE_RE = re.compile(r"\b(\d{4}/\d{2}/\d{2})\b")
@@ -21,7 +21,6 @@ def parse_date(value: str | None) -> datetime | None:
     if not raw:
         return None
 
-    # Try ISO-8601 first
     try:
         iso_candidate = raw.replace("Z", "+00:00")
         dt = datetime.fromisoformat(iso_candidate)
@@ -31,7 +30,6 @@ def parse_date(value: str | None) -> datetime | None:
     except ValueError:
         pass
 
-    # Try RFC 2822 / HTTP-date
     try:
         dt = parsedate_to_datetime(raw)
         if dt.tzinfo is None:
@@ -40,20 +38,13 @@ def parse_date(value: str | None) -> datetime | None:
     except (TypeError, ValueError):
         pass
 
-    # Fallback regexes
-    match = _ISO_DATE_RE.search(raw)
-    if match:
-        try:
-            return datetime.strptime(match.group(1), "%Y-%m-%d").replace(tzinfo=UTC)
-        except ValueError:
-            pass
-
-    match = _SLASH_DATE_RE.search(raw)
-    if match:
-        try:
-            return datetime.strptime(match.group(1), "%Y/%m/%d").replace(tzinfo=UTC)
-        except ValueError:
-            pass
+    for regex, fmt in ((_ISO_DATE_RE, "%Y-%m-%d"), (_SLASH_DATE_RE, "%Y/%m/%d")):
+        match = regex.search(raw)
+        if match:
+            try:
+                return datetime.strptime(match.group(1), fmt).replace(tzinfo=UTC)
+            except ValueError:
+                pass
 
     return None
 
@@ -64,14 +55,27 @@ def normalize_date_str(value: str | None) -> str | None:
     return dt.strftime("%Y-%m-%d") if dt is not None else None
 
 
-def age_in_days(value: str | None, *, now: datetime | None = None) -> float | None:
-    """Compute age in days (>= 0) for a date string relative to now (UTC)."""
+def signed_age_in_days(value: str | None, *, now: datetime | None = None) -> float | None:
+    """Compute signed age in days relative to now (UTC). Negative means future date."""
     dt = parse_date(value)
     if dt is None:
         return None
     ref = now or datetime.now(UTC)
-    delta = (ref - dt).total_seconds() / 86400.0
-    return max(0.0, delta)
+    return (ref - dt).total_seconds() / 86400.0
+
+
+def age_in_days(value: str | None, *, now: datetime | None = None) -> float | None:
+    """Compute non-negative age in days for past dates; returns None for unparseable dates."""
+    signed = signed_age_in_days(value, now=now)
+    if signed is None:
+        return None
+    return max(0.0, signed)
+
+
+def is_future_date(value: str | None, *, now: datetime | None = None, skew_days: float = 1.0) -> bool:
+    """Return True if value is more than skew_days in the future."""
+    signed = signed_age_in_days(value, now=now)
+    return signed is not None and signed < -skew_days
 
 
 def freshness_score(
@@ -82,13 +86,15 @@ def freshness_score(
 ) -> float:
     """Compute a deterministic freshness score in [0.0, 1.0].
 
-    - Unknown date receives a neutral 0.45 score (unless max_age_days is strict).
-    - Known dates decay smoothly with a half-life scaled to max_age_days (or 180 days default).
+    Future dates beyond 1 day of clock skew are penalized (0.20) rather than treated as fresh.
     """
-    days = age_in_days(date_str, now=now)
-    if days is None:
+    signed = signed_age_in_days(date_str, now=now)
+    if signed is None:
         return 0.35 if max_age_days is not None else 0.45
+    if signed < -1.0:
+        return 0.20
 
+    days = max(0.0, signed)
     half_life = float(max_age_days) if max_age_days is not None else 180.0
     half_life = max(1.0, half_life)
     score = math.exp(-math.log(2.0) * (days / half_life))
@@ -102,13 +108,15 @@ def is_within_max_age(
     now: datetime | None = None,
     allow_unknown: bool = True,
 ) -> bool:
-    """Return True if date_str satisfies max_age_days."""
+    """Return True if date_str satisfies max_age_days and is not a far-future date."""
     if max_age_days is None:
         return True
-    days = age_in_days(date_str, now=now)
-    if days is None:
+    signed = signed_age_in_days(date_str, now=now)
+    if signed is None:
         return allow_unknown
-    return days <= float(max_age_days)
+    if signed < -1.0:
+        return False
+    return max(0.0, signed) <= float(max_age_days)
 
 
 def check_outdated_warning(
@@ -124,10 +132,8 @@ def check_outdated_warning(
         return None
     limit = max_age_days if max_age_days is not None else stale_threshold_days
     if days > float(limit):
-        return WarningItem(
-            code="outdated_content",
-            message=f"Document date ({normalize_date_str(date_str)}) is {int(days)} days old (limit: {limit} days).",
-            severity="warning",
-            details={"age_days": int(days), "limit_days": limit},
-        )
+        return {
+            "code": "outdated",
+            "detail": f"Document date ({normalize_date_str(date_str)}) is {int(days)} days old.",
+        }
     return None

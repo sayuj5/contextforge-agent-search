@@ -1,4 +1,4 @@
-"""Member B: Source-free public discovery service."""
+"""Sayuj: Source-free public discovery service."""
 
 from __future__ import annotations
 
@@ -9,8 +9,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
-from app.models import Candidate, EngineError
-from app.security import validate_url
+from app.models.document import Candidate, EngineError
+from app.security import validate_url_async
 
 _USER_AGENT = "ContextForge/0.1 (+https://github.com/sayuj5/contextforge-agent-search)"
 
@@ -20,11 +20,7 @@ def _remaining_seconds(deadline: float | None) -> float:
         return 8.0
     rem = deadline - time.monotonic()
     if rem <= 0:
-        raise EngineError(
-            code="deadline_exceeded",
-            message="Search deadline exceeded before discovery could run",
-            status_code=504,
-        )
+        raise EngineError("internal", "Search deadline exceeded before discovery could run.")
     return min(rem, 10.0)
 
 
@@ -66,7 +62,7 @@ async def _search_duckduckgo(
         if not target:
             continue
         try:
-            safe_url = validate_url(target)
+            safe_url = await validate_url_async(target)
         except EngineError:
             continue
         title = " ".join(link.get_text(" ", strip=True).split())
@@ -74,13 +70,12 @@ async def _search_duckduckgo(
         snippet = " ".join(snippet_el.get_text(" ", strip=True).split()) if snippet_el else ""
         if title:
             candidates.append(
-                Candidate(
-                    url=safe_url,
-                    title=title,
-                    snippet=snippet,
-                    source_type="web",
-                    metadata={"provider": "duckduckgo"},
-                )
+                {
+                    "url": safe_url,
+                    "title": title,
+                    "snippet": snippet,
+                    "date": None,
+                }
             )
     return candidates
 
@@ -117,18 +112,16 @@ async def _search_wikipedia(
         snippet = " ".join(BeautifulSoup(raw_snippet, "lxml").get_text(" ", strip=True).split())
         timestamp = str(item.get("timestamp", ""))[:10] or None
         try:
-            safe_url = validate_url(url)
+            safe_url = await validate_url_async(url)
         except EngineError:
             continue
         candidates.append(
-            Candidate(
-                url=safe_url,
-                title=f"{title} - Wikipedia",
-                snippet=snippet,
-                date=timestamp,
-                source_type="reference",
-                metadata={"provider": "wikipedia"},
-            )
+            {
+                "url": safe_url,
+                "title": f"{title} - Wikipedia",
+                "snippet": snippet,
+                "date": timestamp,
+            }
         )
     return candidates
 
@@ -140,17 +133,12 @@ async def public_discover(
     max_age_days: int | None = None,
     deadline: float | None = None,
 ) -> list[Candidate]:
-    """Discover public web candidates when no source.search_url is provided.
-
-    Matches Member B shared interface contract:
-        public_discover(*, query, role, max_age_days, deadline)
-    """
+    """Discover public web candidates when no source.search_url is provided."""
     timeout = _remaining_seconds(deadline)
     effective_query = query
     if role and role.strip().lower() not in {"", "general", "default"}:
-        # Lightly bias discovery without distorting the core query
         role_hint = role.strip().lower()
-        if role_hint in {"developer", "engineer"} and "docs" not in query.lower():
+        if any(tok in role_hint for tok in ("developer", "engineer")) and "docs" not in query.lower():
             effective_query = f"{query} documentation"
 
     headers = {"User-Agent": _USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
@@ -166,11 +154,10 @@ async def public_discover(
         if isinstance(res, list):
             candidates.extend(res)
 
-    # Deduplicate by URL preserving order
     seen: set[str] = set()
     deduped: list[Candidate] = []
     for cand in candidates:
-        if cand.url not in seen:
-            seen.add(cand.url)
+        if cand["url"] not in seen:
+            seen.add(cand["url"])
             deduped.append(cand)
     return deduped

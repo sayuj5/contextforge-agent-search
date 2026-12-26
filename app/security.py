@@ -9,7 +9,7 @@ import socket
 from urllib.parse import urlparse, urlunparse
 
 from app.config import settings
-from app.models import EngineError
+from app.models.document import EngineError
 
 _ALLOWED_SCHEMES = {"http", "https"}
 _BLOCKED_HOSTS = {
@@ -37,15 +37,6 @@ _SECRET_PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|token|secret|password|passwd|auth)\s*[:=]\s*['\"]?[^\s'\";]+"),
 ]
 
-_INJECTION_PATTERNS = [
-    re.compile(r"(?i)\bignore\s+(all\s+)?(previous|prior|above)\s+instructions?\b"),
-    re.compile(r"(?i)\bdisregard\s+(all\s+)?(previous|prior|system)\s+instructions?\b"),
-    re.compile(r"(?i)\byou\s+are\s+now\s+(a|an|in)\s+"),
-    re.compile(r"(?i)<\s*(system|developer|assistant)\s*>"),
-    re.compile(r"(?i)\b(system\s+prompt|developer\s+message|reveal\s+your\s+prompt)\b"),
-    re.compile(r"(?i)\bexecute\s+(shell|command|bash|powershell|tool)\b"),
-]
-
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True if the IP address (or its IPv4-mapped IPv6 target) is private/reserved."""
@@ -64,36 +55,24 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
 def _parse_and_check_static_url(raw_url: str, *, allow_priv: bool) -> tuple[str, int, str]:
     """Validate scheme, host, credentials, and IP literal; return (host, port, normalized_url)."""
     if not raw_url or not isinstance(raw_url, str):
-        raise EngineError(code="invalid_url", message="URL must be a non-empty string", status_code=400)
+        raise EngineError("unsupported", "URL must be a non-empty string.")
 
     candidate = raw_url.strip()
     parsed = urlparse(candidate)
 
     if parsed.scheme.lower() not in _ALLOWED_SCHEMES:
-        raise EngineError(
-            code="invalid_url",
-            message=f"Unsupported URL scheme: {parsed.scheme or 'missing'}",
-            status_code=400,
-        )
+        raise EngineError("unsupported", "Unsupported URL scheme.")
 
     if not parsed.netloc or not parsed.hostname:
-        raise EngineError(code="invalid_url", message="URL must include a valid host", status_code=400)
+        raise EngineError("unsupported", "URL must include a valid host.")
 
     if parsed.username or parsed.password:
-        raise EngineError(
-            code="invalid_url",
-            message="URLs containing embedded credentials are not permitted",
-            status_code=400,
-        )
+        raise EngineError("blocked", "URLs containing embedded credentials are not permitted.")
 
     host = parsed.hostname.lower().rstrip(".")
     if not allow_priv:
         if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
-            raise EngineError(
-                code="ssrf_blocked",
-                message="Access to local or internal hosts is blocked",
-                status_code=403,
-            )
+            raise EngineError("blocked", "Access to local or internal hosts is blocked.")
 
         try:
             ip_obj = ipaddress.ip_address(host)
@@ -101,11 +80,7 @@ def _parse_and_check_static_url(raw_url: str, *, allow_priv: bool) -> tuple[str,
             ip_obj = None
 
         if ip_obj is not None and _is_forbidden_ip(ip_obj):
-            raise EngineError(
-                code="ssrf_blocked",
-                message="Access to private or reserved IP addresses is blocked",
-                status_code=403,
-            )
+            raise EngineError("blocked", "Access to private or reserved IP addresses is blocked.")
 
     normalized = urlunparse(
         (
@@ -127,11 +102,7 @@ def _check_resolved_infos(infos: list[tuple[object, ...]]) -> None:
         addr_str = str(info[4][0])  # type: ignore[index]
         resolved_ip = ipaddress.ip_address(addr_str.split("%")[0])
         if _is_forbidden_ip(resolved_ip):
-            raise EngineError(
-                code="ssrf_blocked",
-                message="Resolved host points to a private or reserved network",
-                status_code=403,
-            )
+            raise EngineError("blocked", "Resolved host points to a private or reserved network.")
 
 
 def validate_url(raw_url: str, *, allow_private: bool | None = None) -> str:
@@ -187,31 +158,3 @@ def sanitize_headers_for_log(headers: dict[str, str]) -> dict[str, str]:
         k: ("[REDACTED]" if k.lower() in _SENSITIVE_HEADER_KEYS else redact_secrets(v))
         for k, v in headers.items()
     }
-
-
-def detect_prompt_injection(text: str) -> list[str]:
-    """Return matched prompt-injection indicators in untrusted webpage text."""
-    if not text:
-        return []
-    matches: list[str] = []
-    for pattern in _INJECTION_PATTERNS:
-        found = pattern.search(text)
-        if found:
-            matches.append(found.group(0))
-    return matches
-
-
-def isolate_untrusted_text(text: str) -> tuple[str, bool]:
-    """Neutralize prompt-injection directives in untrusted content.
-
-    Returns (sanitized_text, injection_detected).
-    """
-    if not text:
-        return "", False
-    detected = False
-    sanitized = text
-    for pattern in _INJECTION_PATTERNS:
-        if pattern.search(sanitized):
-            detected = True
-            sanitized = pattern.sub("[UNTRUSTED_INSTRUCTION_FILTERED]", sanitized)
-    return sanitized, detected

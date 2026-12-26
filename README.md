@@ -23,13 +23,14 @@ Conventional search engines return unstructured link lists optimized for human c
 flowchart LR
     Agent["AI Agent / Client"] -->|"HTTP JSON (agent-search/1)"| API["FastAPI Router (127.0.0.1:8787)"]
     API --> Orch["Orchestrator"]
-    Orch -->|"source.search_url"| Crawler["Member A: Crawler (discover, fetch_page)"]
-    Orch -->|"source = null"| PubDisc["Member B: Public Discovery"]
-    PubDisc --> Ranker["Member B: Ranking & Freshness"]
+    Orch -->|"source.search_url"| Crawler["Farhan: crawler_service (discover, fetch_page)"]
+    Orch -->|"source = null"| PubDisc["Sayuj: public_discover"]
+    PubDisc --> Ranker["Sayuj: rank & freshness"]
     Crawler --> Ranker
-    Orch --> Cache["Account-Isolated TTL+LRU Cache"]
-    Crawler --> Inspector["Member C: Inspector (build_document, make_outline, open_slice)"]
+    Orch --> Cache["Sayuj: AccountIsolatedCache"]
+    Crawler --> Inspector["Debojyoti: inspection_service (build_document, make_outline)"]
     Inspector --> Cache
+    Orch --> Extractor["Debojyoti: extraction_service (open_slice)"]
 ```
 
 ## 4. Retrieval Lifecycle
@@ -106,9 +107,9 @@ Server address: `http://127.0.0.1:8787`
 
 | Endpoint | Request Fields | Response Fields | Limits |
 | :--- | :--- | :--- | :--- |
-| `POST /find` | `contract`, `query`, `role`, `freshness`, `source` | `results` (`url`, `title`, `date`, `trust`, `why`), `warnings` | Max 10 results, 65,536 bytes |
-| `POST /inspect` | `contract`, `url`, `query` | `outline` (`slice_id`, `kind`, `title`, `tokens`), `warnings` | Max 200 entries, 65,536 bytes |
-| `POST /open` | `contract`, `url`, `slice_id` | `slice_id`, `kind`, `content`, `date`, `warnings` | Max 262,144 bytes |
+| `POST /find` | `contract`, `query`, `role`, `freshness`, `source`, `account` | `results` (`url`, `title`, `date`, `trust`, `why`) | Max 10 results, 65,536 bytes |
+| `POST /inspect` | `contract`, `url`, `query`, `account` | `outline` (`slice_id`, `kind`, `title`, `tokens`), `warnings` | Max 200 entries, 65,536 bytes |
+| `POST /open` | `contract`, `url`, `slice_id`, `account` | `slice_id`, `kind`, `content`, `date`, `warnings` | Max 262,144 bytes |
 | `GET /health` | — | `status`, `contract` | — |
 
 ## 7. Ranking Methodology
@@ -141,6 +142,7 @@ flowchart LR
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m playwright install chromium
 copy .env.example .env
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8787
 ```
@@ -148,8 +150,9 @@ copy .env.example .env
 ## 10. Testing
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\ruff.exe check .
+.\.venv\Scripts\python.exe -m pytest -q tests/test_team_api.py
+.\.venv\Scripts\python.exe -m pytest -q -rs
+.\.venv\Scripts\ruff.exe check app tests scripts
 ```
 
 ## 11. Demo Instructions (3-Minute Demo)
@@ -163,6 +166,6 @@ copy .env.example .env
 
 ## 12. Known Limitations
 
-- Public discovery (`public_discover`) relies on live DuckDuckGo HTML and Wikipedia API responses when `source` is `null`; offline environments should supply mocked `public_discover` or local fixtures.
-- JavaScript-heavy SPAs are not rendered with a headless browser in the lightweight `httpx` crawler.
+- Public discovery (`public_discover`) relies on live DuckDuckGo HTML and Wikipedia API responses when `source` is `null`.
+- Playwright Chromium browser download failed in this Windows environment due to a transient SSL error from `cdn.playwright.dev`; static HTML crawling and `MockTransport` integration tests pass, while live Chromium JS rendering remains unverified locally.
 - `produck` MCP server verification could not be completed in this Windows environment because `produck/mcp.json` invokes `sh`, which is not available on Windows `PATH`.

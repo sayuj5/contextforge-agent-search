@@ -1,4 +1,4 @@
-"""Orchestration layer coordinating discovery, ranking, caching, inspection, and limits."""
+"""Orchestration layer connecting Sayuj, Farhan (crawler_service), and Debojyoti (inspection/extraction)."""
 
 from __future__ import annotations
 
@@ -13,22 +13,16 @@ from app.config import (
     MAX_OUTLINE_ENTRIES,
     settings,
 )
-from app.crawler import discover, fetch_page
-from app.inspector import build_document, make_outline, open_slice
-from app.models import (
-    Account,
-    Document,
-    EngineError,
-    FindRequest,
+from app.models.document import Account, Candidate, Document, EngineError
+from app.models.requests import FindRequest, InspectRequest, OpenRequest
+from app.models.responses import (
     FindResponse,
-    InspectRequest,
     InspectResponse,
-    OpenRequest,
     OpenResponse,
-    WarningItem,
+    SearchResultItem,
 )
-from app.security import validate_url_async
-from app.services.cache import document_cache
+from app.services import crawler_service, extraction_service, inspection_service
+from app.services.cache import document_cache, make_access_scope
 from app.services.discovery import public_discover
 from app.services.freshness import check_outdated_warning
 from app.services.ranking import rank
@@ -46,35 +40,43 @@ def _json_byte_size(model_obj: object) -> int:
     return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
+def _normalize_candidate(raw: Candidate) -> Candidate:
+    """Convert Farhan's Candidate TypedDict at an explicit boundary, preserving nullable date."""
+    return {
+        "url": str(raw["url"]),
+        "title": str(raw["title"]),
+        "snippet": str(raw.get("snippet") or ""),
+        "date": raw.get("date"),
+    }
+
+
 async def run_find(
     req: FindRequest,
     *,
-    account: Account | None = None,
     deadline: float | None = None,
 ) -> FindResponse:
-    """Orchestrate POST /find: validate, discover (supplied or public), rank, and cap."""
+    """Orchestrate POST /find: supplied-site (Farhan) or public discovery (Sayuj), then rank."""
     active_deadline = _make_deadline(deadline)
-    active_account = account or Account()
     max_age_days = req.freshness.max_age_days if req.freshness else None
-    warnings: list[WarningItem] = []
+    internal_account: Account | None = req.account.to_internal() if req.account else None
 
     if req.source is not None:
-        # Supplied source search URL: NEVER fall back to public search on failure
-        safe_search_url = await validate_url_async(req.source.search_url)
-        candidates = await discover(
-            search_url=safe_search_url,
+        # Never rewrite supplied search_url or fall back to public discovery on failure
+        raw_candidates = await crawler_service.discover(
+            search_url=req.source.search_url,
             query=req.query,
-            account=active_account,
+            account=internal_account,
             deadline=active_deadline,
         )
     else:
-        candidates = await public_discover(
+        raw_candidates = await public_discover(
             query=req.query,
             role=req.role,
             max_age_days=max_age_days,
             deadline=active_deadline,
         )
 
+    candidates = [_normalize_candidate(c) for c in raw_candidates]
     ranked = await rank(
         candidates=candidates,
         query=req.query,
@@ -82,85 +84,80 @@ async def run_find(
         max_age_days=max_age_days,
         deadline=active_deadline,
     )
-    ranked = ranked[:MAX_FIND_RESULTS]
 
-    if not ranked and candidates:
-        warnings.append(
-            WarningItem(
-                code="filtered_by_freshness",
-                message="All discovered candidates were filtered out by freshness constraints.",
-                severity="info",
-            )
-        )
-
-    response = FindResponse(results=ranked, warnings=warnings)
+    items = [SearchResultItem(**r) for r in ranked[:MAX_FIND_RESULTS]]
+    response = FindResponse(results=items)
     while _json_byte_size(response) > MAX_FIND_RESPONSE_BYTES and response.results:
         response.results.pop()
 
     if _json_byte_size(response) > MAX_FIND_RESPONSE_BYTES:
-        raise EngineError(
-            code="response_too_large",
-            message="Response exceeds maximum byte limit",
-            status_code=500,
-        )
+        raise EngineError("internal", "Find response exceeds maximum byte limit.")
     return response
 
 
 async def get_or_fetch_document(
     *,
     url: str,
-    account: Account,
+    account: Account | None,
     deadline: float,
 ) -> Document:
-    """Shared document retrieval helper for /inspect and /open with account-isolated caching."""
-    safe_url = await validate_url_async(url)
-    cached = await document_cache.get_document(account.account_id, safe_url)
+    """Shared document retrieval helper for /inspect and /open with scope-isolated caching."""
+    scope = make_access_scope(account)
+    cached = await document_cache.get_document(scope, url)
     if cached is not None:
         return cached
 
-    page = await fetch_page(url=safe_url, account=account, deadline=deadline)
-    doc = await build_document(page=page, deadline=deadline)
+    page = await crawler_service.fetch_page(
+        url=url,
+        account=account,
+        deadline=deadline,
+    )
+    doc = await inspection_service.build_document(
+        page=page,
+        deadline=deadline,
+    )
 
-    stale_warn = check_outdated_warning(doc.date)
-    if stale_warn is not None:
-        doc.warnings.append(stale_warn)
+    doc_warnings = list(doc.get("warnings") or [])
+    stale_warn = check_outdated_warning(page.get("date"))
+    if stale_warn is not None and stale_warn not in doc_warnings:
+        doc_warnings.append(stale_warn)
+        doc = {**doc, "warnings": doc_warnings}
 
-    await document_cache.set_document(account.account_id, safe_url, doc)
+    # Never cache failed login pages
+    if not any(w.get("code") == "login_required" for w in doc_warnings):
+        await document_cache.set_document(scope, url, doc)
     return doc
 
 
 async def run_inspect(
     req: InspectRequest,
     *,
-    account: Account | None = None,
     deadline: float | None = None,
 ) -> InspectResponse:
-    """Orchestrate POST /inspect: fetch/cache document, build outline, enforce byte limit."""
+    """Orchestrate POST /inspect: fetch/build Document, run make_outline, enforce limits."""
     active_deadline = _make_deadline(deadline)
-    active_account = account or Account()
+    internal_account: Account | None = req.account.to_internal() if req.account else None
 
     doc = await get_or_fetch_document(
         url=req.url,
-        account=active_account,
+        account=internal_account,
         deadline=active_deadline,
     )
-    outline = await make_outline(
+    payload = await inspection_service.make_outline(
         document=doc,
-        query=req.query or "",
+        query=req.query,
         deadline=active_deadline,
     )
-    outline = outline[:MAX_OUTLINE_ENTRIES]
 
-    response = InspectResponse(outline=outline, warnings=list(doc.warnings))
+    response = InspectResponse.model_validate(payload)
+    if len(response.outline) > MAX_OUTLINE_ENTRIES:
+        response.outline = response.outline[:MAX_OUTLINE_ENTRIES]
+
     while _json_byte_size(response) > MAX_INSPECT_RESPONSE_BYTES and response.outline:
         response.outline.pop()
 
     if _json_byte_size(response) > MAX_INSPECT_RESPONSE_BYTES:
-        raise EngineError(
-            code="response_too_large",
-            message="Inspect response exceeds maximum byte limit",
-            status_code=500,
-        )
+        raise EngineError("internal", "Inspect response exceeds maximum byte limit.")
 
     return response
 
@@ -168,60 +165,24 @@ async def run_inspect(
 async def run_open(
     req: OpenRequest,
     *,
-    account: Account | None = None,
     deadline: float | None = None,
 ) -> OpenResponse:
-    """Orchestrate POST /open: fetch/cache document and extract exact slice independent of query."""
+    """Orchestrate POST /open: fetch/build Document, run open_slice, enforce limits."""
     active_deadline = _make_deadline(deadline)
-    active_account = account or Account()
+    internal_account: Account | None = req.account.to_internal() if req.account else None
 
     doc = await get_or_fetch_document(
         url=req.url,
-        account=active_account,
+        account=internal_account,
         deadline=active_deadline,
     )
-    evidence = await open_slice(
+    payload = await extraction_service.open_slice(
         document=doc,
         slice_id=req.slice_id,
         deadline=active_deadline,
     )
 
-    warnings = list(doc.warnings)
-    content = evidence.content
-    response = OpenResponse(
-        slice_id=evidence.slice_id,
-        kind=evidence.kind,
-        content=content,
-        date=evidence.date or doc.date,
-        warnings=warnings,
-    )
-
+    response = OpenResponse.model_validate(payload)
     if _json_byte_size(response) > MAX_OPEN_RESPONSE_BYTES:
-        warnings.append(
-            WarningItem(
-                code="slice_truncated",
-                message="Slice content exceeded 262,144-byte response limit and was truncated.",
-                severity="warning",
-            )
-        )
-        overhead = _json_byte_size(
-            OpenResponse(
-                slice_id=evidence.slice_id,
-                kind=evidence.kind,
-                content="",
-                date=evidence.date or doc.date,
-                warnings=warnings,
-            )
-        )
-        budget = max(0, MAX_OPEN_RESPONSE_BYTES - overhead)
-        encoded = content.encode("utf-8")[:budget]
-        truncated_content = encoded.decode("utf-8", errors="ignore")
-        response = OpenResponse(
-            slice_id=evidence.slice_id,
-            kind=evidence.kind,
-            content=truncated_content,
-            date=evidence.date or doc.date,
-            warnings=warnings,
-        )
-
+        raise EngineError("internal", "Open response exceeds maximum byte limit.")
     return response
