@@ -372,6 +372,69 @@ async def _submit(session: _Session, url: str, form: Tag, values: dict[str, str]
     return await session.request(str(parts.copy_with(query="&".join(query).encode())), local=True)
 
 
+async def _archive_pdf(session: _Session, url: str) -> _Resource | None:
+    """Fetch large public reports in bounded ranges pinned to one representation."""
+    gate = _GATE.setdefault(httpx.URL(url).host, asyncio.Semaphore(4))
+
+    async def part(start: int, end: int, etag: str = "", total: int = 0):
+        async with gate:
+            left = session.deadline - monotonic() - 0.5
+            if left <= 0:
+                raise TimeoutError
+            req = session._build(url, None, left)
+            req.headers.update({"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"})
+            if etag:
+                req.headers["If-Match"] = etag
+            response = await session.transport.handle_async_request(req)
+            response.request = req
+            try:
+                if response.status_code in {401, 403, 407, 429, 451}:
+                    raise _blocked()
+                if response.status_code in {404, 410}:
+                    raise EngineError("not_found", "Source not found.")
+                mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+                if mime != "application/pdf" or response.status_code != 206:
+                    if etag:
+                        raise _unsupported()
+                    if response.status_code == 200 and mime == "application/pdf":
+                        return await _read(response), "", 0
+                    return None
+                tag = response.headers.get("etag", "")
+                span = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("content-range", ""))
+                if not etag and not re.fullmatch(r'"[^"]+"', tag):
+                    return None
+                if not span or (etag and tag != etag):
+                    raise _unsupported()
+                lo, hi, size = map(int, span.groups())
+                if (not 0 < size <= MAX_PDF_BYTES or (total and size != total)
+                        or lo != start or hi != min(end, size - 1)
+                        or response.headers.get("content-encoding", "identity") != "identity"):
+                    raise _unsupported()
+                data = await _read(response)
+                if len(data) != hi - lo + 1:
+                    raise _unsupported()
+                return data, tag, size
+            finally:
+                await response.aclose()
+
+    first = await part(0, 65535)
+    if first is None:
+        return None
+    head, etag, total = first
+    if not head.startswith(b"%PDF-"):
+        raise _unsupported()
+    step = max(262144, (total - len(head) + 3) // 4)
+    tasks = [asyncio.create_task(part(i, min(i + step, total) - 1, etag, total))
+             for i in range(len(head), total, step)]
+    try:
+        pieces = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return _Resource(url, "application/pdf", b"".join([head, *(p[0] for p in pieces)]), None)
+
+
 async def _start(
     url: str, account: Account | None, deadline: float, *, search=False
 ) -> tuple[_Session, _Resource]:
@@ -414,6 +477,13 @@ async def _start(
                 raise _blocked()
         else:
             raise _blocked()
+    if (
+        not account and not search and url.startswith("https://www.annualreports.com/HostedData/")
+        and httpx.URL(url).path.lower().endswith(".pdf")
+    ):
+        report = await _archive_pdf(session, url)
+        if report:
+            return session, report
     resource = await session.request(url, local=bool(account) or search)
     if not account:
         session.site = origin(resource.url)

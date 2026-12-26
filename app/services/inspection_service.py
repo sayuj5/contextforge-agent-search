@@ -226,6 +226,30 @@ def _extract_doc_title(soup: BeautifulSoup, root: Tag) -> str:
     return ""
 
 
+def _release_dateline(content: str) -> str | None:
+    """Accept dates tied to a versioned release heading or its byline only."""
+    heading, _, body = content.partition("\n")
+    if len(heading) > 150 or not re.search(r"\b\d+\.\d+", heading):
+        return None
+    if not re.search(r"\brelease(?:d| notes)?\b", heading, re.I):
+        return None
+    if published := extract_iso_date(heading):
+        return published
+    # Short author/date lines occur above the first paragraph. Never
+    # promote a date from a compatibility list or an example in the body.
+    for line in body.strip().splitlines()[:3]:
+        if not line.strip():
+            break
+        if len(line) > 125:
+            break
+        if re.match(r"^(?:posted by\b|published\b|on\b|\d|[a-z]{3,9}\s+\d|.+,\s+on behalf of\b)", line, re.I):
+            if published := extract_iso_date(line):
+                return published
+        elif len(line) > 70 or line.endswith("."):
+            break
+    return None
+
+
 def _extract_page_meta_date(soup: BeautifulSoup) -> str | None:
     meta_names = (
         ("property", "article:published_time"),
@@ -806,7 +830,11 @@ def _extract_post_header(post: Tag) -> tuple[str, str | None]:
         meta_parts.append(f"Post: {clean_single_line(post_id)}")
 
     cls = _class_str(post)
-    if any(tok in cls for tok in ("accepted", "confirmed", "solution", "verified")):
+    if (
+        set(cls.split()) & {"accepted", "confirmed", "solution", "verified", "accepted-answer", "is-solution"}
+        or any(str(post.get(a, "")).lower() in ("true", "yes", "1")
+               for a in ("data-accepted", "data-solved", "data-solution"))
+    ):
         meta_parts.append("Status: confirmed/accepted")
 
     dt = _extract_time_attr(post)
@@ -1122,7 +1150,14 @@ def _extract_blocks_from_html(
                     txt = clean_single_line(txt)
                 elif node.find_parent("section", id=re.compile(r"^section-\d")):
                     txt = clean_single_line(txt)
-                append_text_item(txt, quoted=False, explicit_date=_extract_time_attr(node))
+                # Don't discard a genuine deadline that happens to be adjacent
+                # to a separate instruction aimed at the reading agent.
+                if assess_slice_safety(content=txt, is_quoted_context=False):
+                    flush_section()
+                    append_text_item(txt, quoted=False, explicit_date=_extract_time_attr(node))
+                    flush_section()
+                else:
+                    append_text_item(txt, quoted=False, explicit_date=_extract_time_attr(node))
             return
 
         # Case reporters mark majority, concurring and dissenting opinions.
@@ -1279,7 +1314,7 @@ async def build_document(*, page: Page, deadline: float) -> Document:
             content=content,
         )
         slice_date = pick_evidence_date(
-            explicit_date=d.explicit_date,
+            explicit_date=d.explicit_date or _release_dateline(content),
             content=content,
             page_date=page_date,
         )
@@ -1468,8 +1503,22 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
         total_docs = len(slices)
         avg_len = sum(doc_lens) / max(1, total_docs)
 
-        release_query = re.search(r"\b(?:releases?|released|versions?|changelog|stable)\b", clean_query, re.I)
+        release_query = re.search(
+            r"\b(?:releases?|released|versions?|changelog|stable|lts|feature series|minor series)\b",
+            clean_query,
+            re.I,
+        )
         cutoff = extract_iso_date(clean_query)
+        # Inspect does not receive the user's role. A publisher's document
+        # path still distinguishes a pricing page from a security or quota page.
+        path = document["url"].split("?", 1)[0].lower().split("/")
+        context = clean_query
+        if "pricing" in path:
+            context += " pricing free requests minimum charge"
+        elif any(p.startswith(("security", "securing")) or "encryption" in p for p in path):
+            context += " security isolation encryption"
+        elif any("limits" in p or "quotas" in p for p in path):
+            context += " quota memory cpu time"
         scored: list[tuple[float, int, Evidence]] = []
         for idx, ev in enumerate(slices):
             check_deadline(deadline)
@@ -1484,13 +1533,24 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
                 total_docs=total_docs,
                 avg_len=avg_len,
             )
-            sc = refine_score(sc, ev, clean_query, terms, idx, term_df, total_docs)
+            sc = refine_score(sc, ev, context, terms, idx, term_df, total_docs)
             if sc < 0:
                 continue
+            if "pricing" in path and ev["kind"] == "table":
+                subject = re.sub(r"\s+\(\d+\)$", "", ev["title"]).strip().lower()
+                if subject in path:
+                    sc += 40
+            if cutoff and re.search(r"\b(?:amend\w*|law|rent|rules?|effective|limit|as of|deposit)\b", clean_query, re.I):
+                effective = re.search(r"\b(?:effective|in force|applies from|takes effect)\b(.{1,43})", ev["content"], re.I)
+                if effective and (starts := extract_iso_date(effective[1])):
+                    sc = sc * 0.02 if starts > cutoff else sc + 12
             if release_query:
-                published = extract_iso_date(ev["title"]) or extract_iso_date(ev["content"][:180])
+                dateline = _release_dateline(ev["content"])
+                published = dateline or extract_iso_date(ev["title"]) or extract_iso_date(ev["content"][:180])
                 if published and cutoff and published > cutoff:
                     sc *= 0.05
+                elif dateline:
+                    sc += 55
                 elif published and re.search(r"\d+\.\d+", ev["title"]):
                     sc += 8
                 if re.search(r"\b(?:recent news|latest news|related posts)\b", ev["title"], re.I):

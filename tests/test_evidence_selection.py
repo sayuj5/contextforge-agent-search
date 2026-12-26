@@ -234,3 +234,59 @@ async def test_pep_topic_stemming_skips_rejected(monkeypatch):
     monkeypatch.setattr(catalogs, "_catalog", catalog)
     result = await catalogs._peps("generic alias statement syntax", deadline())
     assert len(result) == 1 and "Parameter" in result[0]["title"]
+
+
+@pytest.mark.asyncio
+async def test_footer_statement_preserves_note_references_and_dates():
+    html = _statement(
+        [
+            "Amounts in millions",
+            "At year end: Notes 2023 2022",
+            "Assets",
+            "Cash 500 390",
+            "Plant & equipment 710 520",
+            "Buildings 90 10",
+            "Inventory J 174 163",
+            "Loans 40 50",
+            "Other (50) 32",
+            "Total current assets 726 613",
+            "42 Consolidated Balance Sheet",
+            "Acme Corp.",
+        ]
+    )
+    assert html
+    doc = await document(html)
+    row = focused_rows(doc, doc["slices"][0]["slice_id"], "Acme Corp inventory and total current assets")
+    assert row
+    assert "Inventory J | 174 | 163" in row["content"]
+    assert "Total current assets | 726 | 613" in row["content"]
+    assert "millions" in row["content"] and "2023 | 2022" in row["content"]
+    assert "Acme Corp." not in row["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header,line",
+    [
+        ("Library 8.1 release notes", "July 17, 2022"),
+        ("Library 8.1 released", "Posted by Pat on 17 Jul 2022"),
+        ("Library Release 8.1 On 2022-07-17", "A new version is ready."),
+        ("Library 8.1 is released!", "Pat, on behalf of the team 17 July 2022"),
+    ],
+)
+async def test_release_dateline_first_with_lts_wording(header, line):
+    doc = await document(
+        f"<h1>{header}</h1><p>{line}</p><p>New version.</p>"
+        "<h2>Compatibility</h2><p>Library 8.1 newest LTS series and supported versions.</p>"
+    )
+    info = await make_outline(
+        document=doc, query="two newest Library LTS series as of March 1, 2023", deadline=deadline()
+    )
+    top = next(e for e in doc["slices"] if e["slice_id"] == info["outline"][0]["slice_id"])
+    assert top["date"] == "2022-07-17" and line in top["content"]
+
+
+@pytest.mark.asyncio
+async def test_release_body_example_does_not_set_publication_date():
+    doc = await document("<h1>Library 8.1 release notes</h1><p>The migration example uses May 1, 2021.</p>")
+    assert doc["slices"][0]["date"] is None

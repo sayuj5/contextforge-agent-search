@@ -145,6 +145,14 @@ def _topic(query: str) -> str:
         clean,
         flags=re.I,
     )
+    clean = re.sub(
+        r"^(?:(?:(?:original|first)\s+)?(?:designer|architect|founder|namesake)\s+of\s+"
+        r"|(?:(?:architect|engineer|person)\s+)?(?:designed|founded|built|established)\s+)(?:the\s+)?",
+        "",
+        clean,
+        flags=re.I,
+    )
+    clean = re.sub(r"\s+open[? ]*$", "", clean, flags=re.I) if re.match(r"when did ", query, re.I) else clean
     candidate = re.split(
         r"(?:'s|’s)?\s+(?:was |is |were )?(?:born|birth(?:day)?|died|death|founded|founding|"
         r"dedicated|dedication|opened|opening|launch(?:ed)?|established|original designer|"
@@ -251,6 +259,21 @@ def _focus(query: str) -> str:
     return " ".join(words[:5])
 
 
+def _leader_reference(query: str, results: list[Candidate]) -> str | None:
+    """A search snippet for a runner-up can point to the entity ahead of it."""
+    match = re.search(r"\b(longest|highest|largest|oldest|tallest|deepest)\s+([a-z]+)\b", query, re.I)
+    if not match or re.search(r"\b(?:second|third|2nd)\b", query, re.I):
+        return None
+    for result in results:
+        text = result["snippet"]
+        if not re.search(rf"\bsecond[-\s]+{re.escape(match[0])}\b", text, re.I):
+            continue
+        after = re.search(r"\((?:after|behind)\s+(?:the\s+)?([^()]{2,80})\)", text, re.I)
+        if after and match[2].casefold() in after[1].casefold().split():
+            return after[1].strip()
+    return None
+
+
 async def public_discover(
     *,
     query: str,
@@ -302,6 +325,16 @@ async def public_discover(
                     task.cancel()
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
+        if isinstance(results[1], list) and (name := _leader_reference(query, results[1])):
+            try:
+                seconds = min(3, end - time.monotonic())
+                if seconds > 0.2:
+                    resolved = await _titles(client, name, seconds)
+                    if resolved:
+                        return resolved
+            except (EngineError, httpx.HTTPError, ValueError, KeyError, TypeError):
+                logger.debug("Related title unavailable")
+
     # An exact title is preferable to incidental mentions scattered across lists.
     if isinstance(results[0], list) and len(results[0]) == 1:
         return results[0]
@@ -314,6 +347,13 @@ async def public_discover(
             logger.debug("Public search unavailable (%s)", type(batch).__name__)
     # Reduce incidental mentions when the main providers return weak matches.
     terms = set(query_terms(query))
+    if catalogs._FINANCIAL.search(query):
+        # Generic financial vocabulary alone can retrieve an unrelated issuer.
+        issuer = catalogs._issuer_words(query)
+        if issuer:
+            unique = {
+                u: item for u, item in unique.items() if issuer[0] in query_terms(item["title"] + " " + u)
+            }
     return [
         item
         for item in unique.values()

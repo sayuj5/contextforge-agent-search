@@ -92,6 +92,65 @@ def refine_score(
             # Legal holdings frequently negate a premise in adjacent sentences.
             if re.search(r"\b(?:we hold|we conclude|we reject)\b", body):
                 score += 7
+    # Rank a holding over a recital of a party's claim. An ordered
+    # phrase match still works when the source negates part of the claim.
+    if "majority opinion" in title:
+        if re.search(r"\b(?:cannot|unless|no official|inherently|we conclude|we hold)\b", body):
+            score += 20
+        sequence = re.findall(r"\w+", q)
+        score += min(
+            27,
+            4
+            * sum(
+                len(a) > 2 and len(b) > 2 and f"{a} {b}" in body
+                for a, b in zip(sequence, sequence[1:], strict=False)
+            ),
+        )
+    if re.search(r"\b(?:conference|accepted|proceedings|submissions)\b", q):
+        if re.search(r"(?:accepted\s+[\d,]+|[\d,]+\s+papers?\s+(?:were\s+)?accepted)", body):
+            score += 34
+            if "main conference" in body:
+                score += 18
+            if "in total" in body or "acceptance rate" in body:
+                score += 18
+    if re.search(r"version|annotation|generic|runtime|compatibility", q):
+        if "compatibility" in title and len(set(re.findall(r"\b\d+\.\d+", body))) > 1:
+            score += 26
+        if "runtime" in body and "lazily" in body and "alias" in q:
+            score += 18
+    if re.search(r"\b(?:recall\w*|lots?|withdraw\w*)\b", q):
+        if re.search(r"\b(?:consumer review|customer review|testimonials?|reviews?|comments?)\b", title):
+            score *= 0.04
+        elif re.search(
+            r"\b(?:recall notice|affected lots?|affected products?|lot code|batch number)\b", body
+        ):
+            score += 26
+    if re.search(r"\b(?:jobs?|queues?|benchmarks?|latency|throughput|test)\b", q):
+        if re.search(r"\b(?:measured|test setup|methodology|p99|p95|jobs/s|median latency|raw data)\b", body):
+            score += 14 + (12 if re.search(r"\d+\s*(?:ms|seconds?|jobs?|req/s)", body) else 0)
+    if "memory" in q and ev["kind"] == "table":
+        if "memory" in body and re.search(r"\b(?:mb|mib|gib)\b", body):
+            score += 18
+        if "cpu time" in body and "memory" in body:
+            score += 20
+    if "status: confirmed/accepted" in body:
+        score += 35
+    if "reply to:" in body and re.search(r"\b(?:worked|solved|fixed|resolved|confirmed)\b", body):
+        score += 18
+    if re.search(r"deadline|admin|before|effective|migration", q) and re.search(
+        r"\b(?:deadline|must|no later than|by \w+ \d+|effective date)\b", body
+    ):
+        score += 12
+    if re.search(r"price|pricing|paid plan|charge|requests?|free|cost|allowance", q):
+        if re.search(
+            r"\b(?:minimum charge|additional million|free tier includes|free tier \(based on)\b", body
+        ):
+            score += 30
+        if "per additional" in body and "included per month" in body:
+            score += 31
+    if re.search(r"security|isolation|sandbox|tenant|patch", q):
+        if re.search(r"boundary enforced|isolated from each other|patch gap.{0,45}\d+ (?:hours|days)", body):
+            score += 28
     if "proxy" in q and re.search("transform|modifi", q) and "proxy" in body and "transform" in body:
         score += 10 + (12 if "cache" in body and "validat" in body else 0)
     if "balance sheet" in q or "financial position" in q:
@@ -106,7 +165,7 @@ def refine_score(
         ):
             score += 22
         if "minimum" in q and re.search(r"\bminimum (?:monthly )?(?:charge|fee)\b", body):
-            score += 45
+            score += 95
         if re.search(r"\b(?:pricing example|example pricing|billable requests)\b", title):
             score *= 0.35
     if "encryption" in q and "by default" in body and "key" in body:

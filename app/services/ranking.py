@@ -17,6 +17,7 @@ from app.services.freshness import (
     is_within_max_age,
     normalize_date_str,
 )
+from app.utils.text_processing import extract_iso_date
 
 # Preserve Unicode terms, identifiers, versions (v1.2.3), units, and hyphenated tokens
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[._:/-][^\W_]+)*", re.UNICODE)
@@ -70,9 +71,9 @@ _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "security": ("security", "cve", "owasp", "vulnerability", "advisory", "auth", "ssrf", "injection", "nist", "tenant", "isolation", "sandbox", "encryption", "permissions"),
     "researcher": ("paper", "study", "arxiv", "analysis", "dataset", "benchmark", "journal", "survey", "wikipedia"),
     "analyst": ("report", "metrics", "data", "comparison", "statistics", "market", "benchmark", "quarterly", "forecast"),
-    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density", "event", "festival", "catering", "venue", "outdoor", "hire", "rental", "capacity"),
-    "education": ("school", "student", "education", "enrollment", "district", "teacher", "course", "teaching", "class", "classes", "workshop", "training", "community"),
-    "relief": ("emergency", "relief", "disaster", "aid", "shelter", "evacuation", "supplies"),
+    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density", "event", "festival", "catering", "venue", "outdoor", "hire", "rental", "capacity", "events", "festivals", "vendors", "caterers"),
+    "education": ("school", "student", "education", "enrollment", "district", "teacher", "course", "teaching", "class", "classes", "workshop", "training", "community", "lessons", "learning", "instruction", "courses"),
+    "relief": ("emergency", "relief", "disaster", "aid", "shelter", "evacuation", "supplies", "response", "rescue", "humanitarian", "deployment", "displaced"),
     "legal": ("policy", "compliance", "regulation", "terms", "license", "gdpr", "law", "gov"),
 }
 
@@ -268,6 +269,7 @@ async def rank(
     query_tokens = _tokenize(query)
     # Dated release notes have an explicit chronological order.
     chronological = re.search(r"\b(?:release[ds]?|newest|latest|versions?|changelog)\b", query, re.I)
+    as_of = extract_iso_date(query)
     phrases = _extract_phrases(query)
     bm25_docs = [
         _tokenize(f"{c['title']} {c['title']} {c['snippet']} {urlparse(c['url']).path}")
@@ -295,13 +297,20 @@ async def rank(
         title_match = len(topic.split()) >= 2 and topic in query.lower()
         firsthand = re.search(r"\b(?:measured|methodology|test setup|raw data|reproducible|p99|latency|sample size)\b", haystack_lower)
         comparison = bool(set(query_tokens) & {"faster", "performance", "fastest", "latency", "benchmark", "throughput", "jobs", "test", "measurements", "measured"})
-        primary_notice = bool(re.search(r"\b(?:recall|safety|withdrawal|lots?|advisory)\b", query, re.I))
+        primary_notice = bool(re.search(r"\b(?:recall(?:ed|s)?|safety|withdrawal|lots?|advisory)\b", query, re.I))
         notice_score = 0.0
+        if as_of and re.search(r"\b(?:rules?|law|as of|deposit|rent|effective|amend\w*)\b", query, re.I):
+            effective = re.search(r"\b(?:effective|applies from|takes effect)\b(.{1,40})", haystack_lower)
+            applies = extract_iso_date(effective[1]) if effective else normalize_date_str(cand.get("date"))
+            if applies and applies > as_of:
+                notice_score -= 1.1
+            elif re.search(r"\b(?:amend\w*|suspend\w*|suspension|supersed\w*)\b", haystack_lower):
+                notice_score += 0.32
         if primary_notice:
             if re.search(r"\b(?:official|recall notice|bulletin|affected lots?|safety notice|manufacturer)\b", haystack_lower):
-                notice_score += 0.24
-            if re.search(r"\b(?:customer reviews?|comments?|forum|testimonials?)\b", haystack_lower):
-                notice_score -= 0.34
+                notice_score += 0.45
+            if re.search(r"\b(?:reviews?|comments?|forum|testimonials?)\b", haystack_lower):
+                notice_score -= 0.85
         if comparison and re.search(r"\b(?:roundup|top \d+|affiliate|sponsored|listicle)\b", haystack_lower):
             notice_score -= 0.15
         combined = (
@@ -309,9 +318,9 @@ async def rank(
             + 0.34 * bm25
             + 0.25 * coverage
             + (0.18 if title_match else 0.0)
-            + (0.18 if comparison and firsthand else 0.0)
+            + (0.45 if comparison and firsthand else 0.0)
             + phrase_bonus
-            + rel_gate * (0.20 * auth + 0.50 * role_score + 0.18 * fresh)
+            + rel_gate * (0.20 * auth + 0.86 * role_score + 0.18 * fresh)
             - penalty
         )
         trust = round(max(0.0, min(1.0, 0.50 * auth + 0.25 * fresh + 0.25 * bm25 - penalty)), 3)
@@ -345,6 +354,9 @@ async def rank(
         "release" in row[3]["title"].lower() for row in scored
     ):
         scored.sort(key=lambda row: row[3]["date"], reverse=True)
+
+    if scored and all(re.match(r"^\d{4} .*Front Matter$", row[3]["title"]) for row in scored):
+        scored.sort(key=lambda row: row[3]["title"][:4], reverse=True)
 
     # Deduplicate only when BOTH normalized title AND snippet fingerprint match
     final_results: list[SearchResult] = []

@@ -102,7 +102,12 @@ def focused_rows(document: Document, first_id: str, query: str) -> Evidence | No
             continue
         cells = row.strip("|").split(" | ")
         if financial:
-            cells = cells[:1]
+            if not any(re.search(r"\d", value) for value in cells[1:]):
+                hits.append(set())
+                continue
+            # A printed note reference can share the label column. Keep
+            # the letter in the returned evidence, omit it only for matching.
+            cells = [re.sub(r"\s+[A-Z]$", "", cells[0].strip())]
         else:
             cells = cells[:3]
         labels = set(tokenize_for_search(" ".join(cells)))

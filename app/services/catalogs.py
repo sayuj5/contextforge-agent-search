@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import sys
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from datetime import date
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from app.models.document import Candidate
+from app.models.document import Candidate, EngineError
 from app.services.crawler_service import _budget, _Session
 from app.utils.text_processing import extract_iso_date, query_terms
 from app.utils.url_utils import checked_url
@@ -109,6 +110,10 @@ def _issuer_words(value: str) -> list[str]:
         "current",
         "inventory",
         "inventories",
+        "merchandise",
+        "taxes",
+        "liabilities",
+        "depreciation",
         "equipment",
         "property",
         "plant",
@@ -184,6 +189,10 @@ async def _peps(query: str, deadline: float) -> list[Candidate]:
         }
 
     terms = topic(query)
+    if re.search(r"\b(?:obsolet\w*|remov\w*|retir\w*|deprecat\w*)\b", query, re.I) and (
+        "module" in terms or "library" in terms
+    ):
+        terms.update({"remov", "dead", "batterie", "standard", "library"})
     if re.search(r"\balias(?:es)?\b", query, re.I) and any(
         w in terms for w in ("generic", "statement", "syntax")
     ):
@@ -345,6 +354,23 @@ def _english(field: dict | None) -> str:
     return (field or {}).get("en", "")
 
 
+def _award_terms(text: str) -> set[str]:
+    # Related noun and adjective endings in scientific citations.
+    return {
+        re.sub(r"(?:ivity|ive|ion|ing|ies|s)$", "", term) if len(term) > 6 else term
+        for term in query_terms(text)
+    }
+
+
+async def _birthplace(item: Candidate, deadline: float) -> None:
+    try:
+        html = await _catalog(item["url"], deadline)
+    except (EngineError, TimeoutError):
+        return
+    if birth := BeautifulSoup(html, "lxml").select_one(".born-date"):
+        item["snippet"] = " ".join(birth.stripped_strings)[:300]
+
+
 async def _awards(query: str, deadline: float) -> list[Candidate]:
     """Find awards by year, category, names and citation language in the public API."""
     catalog = json.loads(await _catalog("https://api.nobelprize.org/2.1/nobelPrizes?limit=1000", deadline))
@@ -368,42 +394,75 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
         "science",
     }
     years = set(re.findall(r"\b(?:19|20)\d{2}\b", query))
-    ranked = []
+    individual = re.search(r"\b(?:founder|person|individual|born|birth)\b", query, re.I)
+    earliest = re.search(r"\b(?:first|earliest|inaugural)\b", query, re.I)
+    # Weight distinctive citation terms above words repeated in the category
+    # and the motivation. Resolve ties by year only after comparing the facts.
+    category_words = set()
+    records = []
+    frequency: Counter[str] = Counter()
     for award in catalog["nobelPrizes"]:
         year = award["awardYear"]
         if years and year not in years:
             continue
         category = _english(award["category"])
         people = award.get("laureates") or []
-        if not people:
+        if not people or (individual and all("orgName" in p for p in people)):
             continue
         names = " ".join(_english(p.get("fullName") or p.get("orgName")) for p in people)
         reason = " ".join(_english(p.get("motivation")) for p in people)
+        category_terms = set(query_terms(category))
+        category_words.update(category_terms)
+        citation = _award_terms(reason)
+        frequency.update(citation)
+        records.append((year, category, category_terms, names, citation))
+    focus = _award_terms(" ".join(sorted(terms - category_words)))
+    ranked = []
+    for year, category, category_terms, names, citation in records:
         name_hits = set(query_terms(names)) & terms
-        reason_hits = set(query_terms(reason)) & terms
-        category_hit = bool(terms & set(query_terms(category)))
-        if not (name_hits or reason_hits or (category_hit and years)):
+        reason_hits = citation & focus
+        category_hit = bool(terms & category_terms)
+        if category_words & terms and not category_hit:
             continue
-        score = 5 * len(name_hits) + 3 * len(reason_hits) + 3 * category_hit
+        if not (name_hits or reason_hits or (category_hit and (years or "first" in query.lower()))):
+            continue
+        weight = sum(1 + math.log((len(records) + 1) / (frequency[t] + 1)) for t in sorted(reason_hits))
+        score = 8 * len(name_hits) + weight + 5 * category_hit
         slug = category.lower().split()[0]
         if "medicine" in category.lower():
             slug = "medicine"
         if not re.fullmatch("[a-z]+", slug):
             continue
         url = f"https://www.nobelprize.org/prizes/{slug}/{year}/summary/"
-        ranked.append((score, year, url, category))
+        ranked.append((score, year, url, category, len(name_hits)))
     if not ranked:
         return []
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    _, year, url, category = ranked[0]
-    soup = BeautifulSoup(await _read(url, deadline), "lxml")
+    if earliest:
+        # A named organization's first win differs from the first prize
+        # awarded in an entire category.
+        if not individual:
+            best_name = max(row[4] for row in ranked)
+            if best_name:
+                ranked = [row for row in ranked if row[4] == best_name]
+        ranked.sort(key=lambda row: (row[1], -row[0]))
+    else:
+        ranked.sort(key=lambda row: (-row[0], row[1]))
+    _, year, url, category, _ = ranked[0]
+    soup = BeautifulSoup(await _catalog(url, deadline), "lxml")
     facts = {}
     for link in soup.select('a[href$="/facts/"]'):
         target = urljoin(url, link["href"])
         name = link.get_text(" ", strip=True)
         if name and urlsplit(target).hostname == "www.nobelprize.org" and f"/{year}/" in target:
             facts.setdefault(target, _item(target, f"{name} - Nobel Prize {category} {year}"))
-    return list(facts.values())[:4]
+    results = list(facts.values())[:4]
+    if len(results) > 1 and re.search(r"\b(?:birth|born|birthplace)\b", query, re.I):
+        # Use birth metadata only. Death locations and later affiliations
+        # can otherwise match the wrong person in the same award.
+        end = min(deadline - 0.25, time.monotonic() + 3)
+        if end > time.monotonic():
+            await asyncio.gather(*(_birthplace(item, end) for item in results))
+    return results
 
 
 # Provider documentation roots. Enumerate real publisher links rather than

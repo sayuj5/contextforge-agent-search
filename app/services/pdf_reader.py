@@ -22,9 +22,14 @@ _AMOUNT = r"(?:[$€£]?\s*\(?\d[\d,]*(?:\.\d+)?\)?|[—–-])"
 _ROW = re.compile(rf"^(.+?[^\d\s])\s+({_AMOUNT}(?:\s+{_AMOUNT}){{1,3}})\s*$")
 
 
+def _statement_heading(lines: list[str]) -> str | None:
+    # In some PDF reading orders the running title follows the page body.
+    return next((s for s in [*lines[:8], *lines[-4:]] if len(s) < 125 and _STATEMENT.search(s)), None)
+
+
 def _statement(lines: list[str]) -> str | None:
     """Recognize annual statements with explicit dates and aligned numeric rows."""
-    heading = next((s for s in lines[:8] if _STATEMENT.search(s)), None)
+    heading = _statement_heading(lines)
     if not heading:
         return None
     start = next(
@@ -33,6 +38,8 @@ def _statement(lines: list[str]) -> str | None:
     if not start:
         return None
     preamble = " ".join(lines[:start])
+    if heading not in lines[:start]:
+        preamble = f"{heading} {preamble}"
     years = re.findall(r"\b(?:19|20)\d{2}\b", preamble)
     if not 2 <= len(years) <= 4 or len(set(years)) != len(years):
         return None
@@ -59,6 +66,27 @@ def _statement(lines: list[str]) -> str | None:
     )
 
 
+def _page_lines(text: str) -> list[str]:
+    """Handle PDF subsets with sequential printable ASCII glyph IDs and no Unicode map."""
+    if "\x01" not in text:
+        return [s.strip() for s in text.replace("\r", "").splitlines() if s.strip()]
+    # PDFium inserts CRLF at line breaks and spaces at column boundaries.
+    # In this subset, position 1 represents space and 2..95 represent ! through ~.
+    # Reject ambiguous pages rather than guess values from unrecognized text.
+    if text.count("\x01") < 8 or "\r\n" not in text:
+        return []
+    rows = []
+    for line in text.split("\r\n"):
+        chars = [" " if c == " " else chr(ord(c) + 31) if 1 <= ord(c) <= 95 else "\ufffd" for c in line]
+        if row := "".join(chars).strip():
+            rows.append(row)
+    if not _statement(rows) or not any(
+        s.casefold() == "total assets" or s.casefold().startswith("total assets ") for s in rows
+    ):
+        return []
+    return rows
+
+
 def _extract(data: bytes) -> str:
     import pypdfium2 as pdf
 
@@ -69,10 +97,10 @@ def _extract(data: bytes) -> str:
             raise ValueError("Too many pages")
         for i, page in enumerate(document, 1):
             text_page = page.get_textpage()
-            text = text_page.get_text_bounded().replace("\r", "")
+            text = text_page.get_text_bounded()
             text_page.close()
             page.close()
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            lines = _page_lines(text)
             if not lines:
                 continue
             # Keep page boundaries and column order. Never infer missing values.
@@ -86,7 +114,7 @@ def _extract(data: bytes) -> str:
             body = escape("\n".join(lines))
             statement = _statement(lines)
             if statement:
-                heading = next(s for s in lines[:8] if _STATEMENT.search(s))
+                heading = _statement_heading(lines) or heading
             fragment = f"<h2>Page {i} {escape(heading)}</h2>" + (statement or f"<pre>{body}</pre>")
             size += len(fragment)
             if size > 3_000_000:
