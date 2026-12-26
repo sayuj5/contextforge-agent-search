@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 import sys
 from html import escape
@@ -10,8 +11,52 @@ from time import monotonic
 
 from app.models.document import EngineError
 
-MAX_PDF_BYTES = 16 * 1024 * 1024
+MAX_PDF_BYTES = 32 * 1024 * 1024
 _WORKERS = asyncio.Semaphore(2)
+
+
+_STATEMENT = re.compile(
+    r"(?:consolidated\s*)?(?:balance\s*sheets?|statements?\s*of\s*financial\s*position)\b", re.I
+)
+_AMOUNT = r"(?:[$€£]?\s*\(?\d[\d,]*(?:\.\d+)?\)?|[—–-])"
+_ROW = re.compile(rf"^(.+?[^\d\s])\s+({_AMOUNT}(?:\s+{_AMOUNT}){{1,3}})\s*$")
+
+
+def _statement(lines: list[str]) -> str | None:
+    """Recognize annual statements with explicit dates and aligned numeric rows."""
+    heading = next((s for s in lines[:8] if _STATEMENT.search(s)), None)
+    if not heading:
+        return None
+    start = next(
+        (i for i, s in enumerate(lines[:20]) if re.fullmatch(r"(?:current\s*)?assets:?", s, re.I)), None
+    )
+    if not start:
+        return None
+    preamble = " ".join(lines[:start])
+    years = re.findall(r"\b(?:19|20)\d{2}\b", preamble)
+    if not 2 <= len(years) <= 4 or len(set(years)) != len(years):
+        return None
+    rows = []
+    matches = 0
+    for line in lines[start:]:
+        cleaned = re.sub(r"(?:\s*\.){3,}", " ", line)
+        match = _ROW.fullmatch(cleaned)
+        values = re.findall(_AMOUNT, match[2]) if match else []
+        if match and len(values) == len(years):
+            cells = [match[1], *values]
+            row = "".join(f"<td>{escape(cell.strip())}</td>" for cell in cells)
+            matches += 1
+        else:
+            # Keep long lines or uncertain amounts verbatim without inventing alignment.
+            row = f"<td>{escape(line)}</td>" + "<td></td>" * len(years)
+        rows.append(f"<tr>{row}</tr>")
+    if matches < 5:
+        return None
+    columns = "".join(f"<th>{y}</th>" for y in years)
+    return (
+        f"<table><caption>{escape(preamble)}</caption>"
+        f"<thead><tr><th>Item</th>{columns}</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+    )
 
 
 def _extract(data: bytes) -> str:
@@ -39,7 +84,10 @@ def _extract(data: bytes) -> str:
                     headings.append(line)
             heading = max(headings, key=len, default="")
             body = escape("\n".join(lines))
-            fragment = f"<h2>Page {i} {escape(heading)}</h2><pre>{body}</pre>"
+            statement = _statement(lines)
+            if statement:
+                heading = next(s for s in lines[:8] if _STATEMENT.search(s))
+            fragment = f"<h2>Page {i} {escape(heading)}</h2>" + (statement or f"<pre>{body}</pre>")
             size += len(fragment)
             if size > 3_000_000:
                 raise ValueError("Too much text")

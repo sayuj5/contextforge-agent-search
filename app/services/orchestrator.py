@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 
 from app.config import (
@@ -29,6 +30,8 @@ from app.services.cache import document_cache, make_access_scope
 from app.services.discovery import public_discover
 from app.services.freshness import check_outdated_warning
 from app.services.ranking import rank
+from app.services.table_views import focused_rows
+from app.utils.text_processing import truncate_at_boundary
 
 _report_tasks: dict[str, asyncio.Task] = {}
 _logger = logging.getLogger(__name__)
@@ -55,7 +58,9 @@ async def _prepare_report(url: str, deadline: float) -> None:
 
     async def prepare():
         try:
-            await _fetch_document(url=url, account=None, deadline=deadline + 10)
+            # Allow an in-flight download to finish during the following inspect.
+            # Each caller still stops waiting before its own deadline.
+            await _fetch_document(url=url, account=None, deadline=deadline + 15)
         except (EngineError, TimeoutError):
             # Inspect can retry a failed download within its own budget.
             pass
@@ -124,7 +129,21 @@ async def run_find(
         deadline=active_deadline,
     )
 
-    items = [SearchResultItem(**r) for r in ranked[:MAX_FIND_RESULTS]]
+    # Keep the full ranked pool for site search. Public queries benefit from
+    # fewer near-duplicate articles and less material unrelated to the question.
+    limit = MAX_FIND_RESULTS if req.source else 4
+    if (
+        req.source is None
+        and re.search(
+            r"\b(?:two|2)\s+(?:most recent|latest|newest|versions?|releases?)\b"
+            r"|\b(?:latest|newest|most recent)\s+(?:two|2)\b|\band the one before (?:it|that)\b",
+            req.query,
+            re.I,
+        )
+        and all(row["date"] and "release" in row["title"].lower() for row in ranked)
+    ):
+        limit = 2
+    items = [SearchResultItem(**r) for r in ranked[:limit]]
     response = FindResponse(results=items)
     while _json_byte_size(response) > MAX_FIND_RESPONSE_BYTES and response.results:
         response.results.pop()
@@ -215,7 +234,24 @@ async def run_inspect(
     )
 
     response = InspectResponse.model_validate(payload)
-    if len(response.outline) > MAX_OUTLINE_ENTRIES:
+    if req.query.strip() and response.outline:
+        first = response.outline[0]
+        view = focused_rows(doc, first.slice_id, req.query)
+        if view:
+            first.slice_id, first.title, first.tokens = view["slice_id"], view["title"], view["tokens"]
+            response.outline = [first]
+        else:
+            response.outline = response.outline[:5]
+            for row in response.outline:
+                row.title = truncate_at_boundary(row.title, 84)
+        # Keep real access and safety warnings. A ranked subset is expected
+        # for a query. Do not report the internal, pre-selection count.
+        response.warnings = [
+            w
+            for w in response.warnings
+            if not (w.code == "partial" and w.detail.startswith("Showing the top "))
+        ]
+    else:
         response.outline = response.outline[:MAX_OUTLINE_ENTRIES]
 
     while _json_byte_size(response) > MAX_INSPECT_RESPONSE_BYTES and response.outline:

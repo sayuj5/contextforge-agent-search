@@ -544,7 +544,7 @@ def _html(resource: _Resource) -> tuple[str, BeautifulSoup]:
 
 _ROOT = "#app, #root, #__next, [data-reactroot]"
 _REPLIES = "#replies, .replies, [data-replies], #comments, .comments"
-_MORE = re.compile(r"^(?:show|load|view)(?: all| more)?(?: \d+)? (?:replies|comments)$", re.I)
+_MORE = re.compile(r"^(?:show|load|view|expand)(?: all| more)?(?: \d+)? (?:replies|comments)(?:\s*\(\d+\))?$", re.I)
 _BROWSERS = asyncio.Semaphore(2)
 
 
@@ -621,7 +621,7 @@ async def _render(session: _Session, resource: _Resource, soup: BeautifulSoup, k
     left = session.deadline - monotonic() - 0.8
     if left <= 0:
         raise _unsupported()
-    async with _BROWSERS, asyncio.timeout(min(7, left)), async_playwright() as driver:
+    async with _BROWSERS, asyncio.timeout(min(9, left)), async_playwright() as driver:
         browser = await _launch(driver)
         try:
             context = await browser.new_context(service_workers="block", accept_downloads=False)

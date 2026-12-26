@@ -70,8 +70,8 @@ _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "security": ("security", "cve", "owasp", "vulnerability", "advisory", "auth", "ssrf", "injection", "nist", "tenant", "isolation", "sandbox", "encryption", "permissions"),
     "researcher": ("paper", "study", "arxiv", "analysis", "dataset", "benchmark", "journal", "survey", "wikipedia"),
     "analyst": ("report", "metrics", "data", "comparison", "statistics", "market", "benchmark", "quarterly", "forecast"),
-    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density"),
-    "education": ("school", "student", "education", "enrollment", "district", "teacher"),
+    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density", "event", "festival", "catering", "venue", "outdoor", "hire", "rental", "capacity"),
+    "education": ("school", "student", "education", "enrollment", "district", "teacher", "course", "teaching", "class", "classes", "workshop", "training", "community"),
     "relief": ("emergency", "relief", "disaster", "aid", "shelter", "evacuation", "supplies"),
     "legal": ("policy", "compliance", "regulation", "terms", "license", "gdpr", "law", "gov"),
 }
@@ -79,6 +79,10 @@ _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
 _ROLE_SYNONYMS: dict[str, str] = {
     "engineering": "engineer",
     "educator": "education",
+    "course": "education",
+    "community": "education",
+    "festival": "planner",
+    "disaster": "relief",
     "urban planning": "planner",
     "software engineer": "engineer",
     "backend engineer": "engineer",
@@ -198,9 +202,9 @@ def _role_alignment(role: str | None, url: str, title: str, snippet: str) -> flo
         return min(1.0, 0.4 + 0.6 * overlap)
 
     haystack = f"{url} {title} {snippet}".lower()
-    words = set(re.findall(r"[\w-]+", haystack))
+    words = set(re.findall(r"\w+", haystack)) | set(re.findall(r"[\w-]+", haystack))
     hits = sum(1 for kw in keywords if kw in words)
-    return min(1.0, 0.35 + 0.16 * hits)
+    return min(1.0, 0.15 + 0.29 * hits)
 
 
 def _bm25_scores(docs: list[list[str]], query_tokens: list[str], k1: float = 1.5, b: float = 0.75) -> list[float]:
@@ -290,14 +294,24 @@ async def rank(
         topic = cand["title"].removesuffix(" - Wikipedia").lower().strip()
         title_match = len(topic.split()) >= 2 and topic in query.lower()
         firsthand = re.search(r"\b(?:measured|methodology|test setup|raw data|reproducible|p99|latency|sample size)\b", haystack_lower)
-        comparison = bool(set(query_tokens) & {"faster", "performance", "fastest", "latency", "benchmark", "throughput"})
+        comparison = bool(set(query_tokens) & {"faster", "performance", "fastest", "latency", "benchmark", "throughput", "jobs", "test", "measurements", "measured"})
+        primary_notice = bool(re.search(r"\b(?:recall|safety|withdrawal|lots?|advisory)\b", query, re.I))
+        notice_score = 0.0
+        if primary_notice:
+            if re.search(r"\b(?:official|recall notice|bulletin|affected lots?|safety notice|manufacturer)\b", haystack_lower):
+                notice_score += 0.24
+            if re.search(r"\b(?:customer reviews?|comments?|forum|testimonials?)\b", haystack_lower):
+                notice_score -= 0.34
+        if comparison and re.search(r"\b(?:roundup|top \d+|affiliate|sponsored|listicle)\b", haystack_lower):
+            notice_score -= 0.15
         combined = (
-            0.34 * bm25
+            notice_score
+            + 0.34 * bm25
             + 0.25 * coverage
             + (0.18 if title_match else 0.0)
             + (0.18 if comparison and firsthand else 0.0)
             + phrase_bonus
-            + rel_gate * (0.20 * auth + 0.28 * role_score + 0.18 * fresh)
+            + rel_gate * (0.20 * auth + 0.50 * role_score + 0.18 * fresh)
             - penalty
         )
         trust = round(max(0.0, min(1.0, 0.50 * auth + 0.25 * fresh + 0.25 * bm25 - penalty)), 3)
@@ -309,15 +323,11 @@ async def rank(
             days = age_in_days(cand.get("date"))
             age_note = f"{int(days)}d" if days is not None else "unknown"
 
-        why_parts = [
-            f"relevance={bm25:.2f}",
-            f"authority={auth_label}({auth:.2f})",
-            f"role_fit={role_score:.2f}",
-            f"freshness={age_note}",
-        ]
         if flagged:
-            why_parts.append("spam_or_injection_penalized")
-        why_str = "; ".join(why_parts)[:300]
+            why_str = "Untrusted directives or repetition detected."
+        else:
+            matches = [k for k in _resolve_role_keywords(role) if k in haystack_lower][:3]
+            why_str = ("Matches " + ", ".join(matches)) if matches else f"Source authority {auth_label}, age {age_note}"
 
         result: SearchResult = {
             "url": cand["url"],

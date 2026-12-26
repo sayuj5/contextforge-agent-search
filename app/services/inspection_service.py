@@ -17,6 +17,7 @@ from typing import Any, Literal
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from app.models.document import Document, EngineError, Evidence, Page, WarningItem
+from app.services.relevance import refine_score
 from app.services.safety_service import (
     assess_slice_safety,
     extract_hidden_text_directives,
@@ -184,6 +185,9 @@ def _is_post_container(node: Any) -> bool:
 
 def _select_content_root(soup: BeautifulSoup) -> Tag:
     """Prefer <main>, then <article>(s), then role=main, with a sensible fallback."""
+    primary = soup.select_one(".devsite-article-body, article.docs-content, #main-col-body")
+    if primary and primary.find(["p", "table", "h1", "h2"]):
+        return primary
     main_tag = soup.find("main")
     if isinstance(main_tag, Tag):
         if clean_single_line(main_tag.get_text(" ", strip=True)) or main_tag.find(["table", "figure", "pre"]):
@@ -271,6 +275,14 @@ def _extract_inline_text(node: Tag | NavigableString) -> str:
         name = cur.name or ""
         if name in _DROP_ALWAYS or is_hidden_element(cur):
             return
+        if name == "a" and ("page-label" in _class_str(cur) or "pilcrow" in _class_str(cur)):
+            return
+        if name == "abbr" and cur.find_parent("th") and cur.get("title"):
+            label = cur.get_text(strip=True)
+            expanded = clean_single_line(str(cur["title"]))
+            if label and 0 < len(expanded) < 45 and label != expanded:
+                parts.append(f"{label} ({expanded})")
+                return
         if name == "br":
             parts.append("\n")
             return
@@ -498,6 +510,8 @@ def _table_to_chunks(
 
     # Split large tables into coherent row groups with repeated headers.
     chunks: list[list[str]] = []
+    # Wide tables need fewer rows to keep repeated context affordable.
+    rows_per_group = 3 if col_count >= 5 and len(formatted_data_rows) > 10 else 6
     current_rows: list[str] = []
     current_len = 0
     reserve_footer = len(footer_block) + 2 if footer_block else 0
@@ -507,7 +521,7 @@ def _table_to_chunks(
         chunks.append([])
     else:
         for r_line in formatted_data_rows:
-            if current_rows and (len(current_rows) >= 6 or current_len + len(r_line) + 1 > row_budget):
+            if current_rows and (len(current_rows) >= rows_per_group or current_len + len(r_line) + 1 > row_budget):
                 chunks.append(current_rows)
                 current_rows = [r_line]
                 current_len = len(r_line)
@@ -538,7 +552,7 @@ def _table_to_chunks(
                 if cells:
                     label = cells[0]
                     if len(cells) > 1 and not any(c.isalpha() for c in label):
-                        label += " " + next((v for v in cells[1:4] if any(c.isalpha() for c in v)), cells[1])
+                        label += " " + next((v for v in cells[1:4] if sum(c.isalpha() for c in v) > 1), cells[1])
                     labels.append(truncate_at_boundary(label, 27))
             title = f"{truncate_at_boundary(base_title, 55)} ({idx}/{total}) " + ", ".join(labels)
         out.append(
@@ -848,7 +862,11 @@ def _extract_blocks_from_html(
             full_text = body_text
 
         base_title = force_title or _format_heading_title(buf_heading, fallback=doc_title or "Section")
-        chunks = _split_long_text(full_text)
+        # Keep short normative sections intact across a paragraph boundary.
+        if re.match(r"^\d+(?:\.\d+)+\.", heading_text) and len(full_text) <= 2150:
+            chunks = [full_text]
+        else:
+            chunks = _split_long_text(full_text)
         total = len(chunks)
         base_loc = next_locator()
         for idx, chunk in enumerate(chunks, start=1):
@@ -1069,7 +1087,26 @@ def _extract_blocks_from_html(
                     flush_section()
             return
 
+        # Keep a definition and its constraints in the same slice. A neighboring
+        # setting can have a different minimum, maximum and error condition.
+        if name == "dl" and len(node.find_all("dt", recursive=False)) > 1:
+            pairs = node.find_all(["dt", "dd"], recursive=False)
+            pairs = [p for p in pairs if p.name == "dt" or p.get_text(strip=True)]
+            if all(p.name == ("dd" if i % 2 else "dt") for i, p in enumerate(pairs)) and len(pairs) % 2 == 0:
+                flush_section()
+                for term, desc in zip(pairs[::2], pairs[1::2], strict=True):
+                    label = _extract_inline_text(term)
+                    text = clean_single_line(" ".join(_extract_inline_text(c) for c in desc.children))
+                    append_text_item(f"{label} {text}".strip())
+                    flush_section(force_title=label or "Definition")
+                return
+
         # Lists preserve bullets, numbering, and definition labels.
+        if name in ("ul", "ol") and node.find(["h2", "h3", "table", "article"]):
+            # Some tab controls contain complete articles inside list items.
+            for child in node.children:
+                walk(child, inside_post=inside_post)
+            return
         if name in ("ul", "ol", "dl"):
             list_txt = _format_list(node)
             if list_txt:
@@ -1080,7 +1117,24 @@ def _extract_blocks_from_html(
         if name == "p":
             txt = _extract_inline_text(node)
             if txt:
+                if node.find_parent("article", class_="opinion"):
+                    flush_section()
+                    txt = clean_single_line(txt)
+                elif node.find_parent("section", id=re.compile(r"^section-\d")):
+                    txt = clean_single_line(txt)
                 append_text_item(txt, quoted=False, explicit_date=_extract_time_attr(node))
+            return
+
+        # Case reporters mark majority, concurring and dissenting opinions.
+        # Avoid attaching page numbers to words across printed page breaks.
+        if name == "article" and "opinion" in _class_str(node).split():
+            flush_section()
+            opinion = str(node.get("data-type") or "court").replace("_", " ").title()
+            heading_stack.append((6, f"{opinion} opinion"))
+            for child in node.children:
+                walk(child, inside_post=True)
+            flush_section()
+            heading_stack.pop()
             return
 
         # Forum post/reply containers stay separated as coherent sections without duplication.
@@ -1118,6 +1172,10 @@ def _extract_blocks_from_html(
             return
 
         # Keep container blocks recursive so nested headings/tables/lists stay separated.
+        if "-" in name and node.find(["h1", "h2", "h3", "p", "table"]):
+            for child in node.children:
+                walk(child, inside_post=inside_post)
+            return
         if name in _BLOCK_WRAPPERS or name in ("header", "footer", "aside", "figure", "figcaption", "address"):
             for child in node.children:
                 walk(child, inside_post=inside_post)
@@ -1426,6 +1484,9 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
                 total_docs=total_docs,
                 avg_len=avg_len,
             )
+            sc = refine_score(sc, ev, clean_query, terms, idx, term_df, total_docs)
+            if sc < 0:
+                continue
             if release_query:
                 published = extract_iso_date(ev["title"]) or extract_iso_date(ev["content"][:180])
                 if published and cutoff and published > cutoff:
@@ -1437,7 +1498,9 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
             scored.append((sc, idx, ev))
         # Sort by descending score, then original source order for strict determinism.
         scored.sort(key=lambda item: (-item[0], item[1]))
-        ordered = [item[2] for item in scored]
+        # Retain safety warnings, but do not recommend live instructions.
+        # Quoted research examples remain addressable.
+        ordered = [item[2] for item in scored if item[0] >= 0]
     else:
         ordered = slices
 

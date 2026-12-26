@@ -6,6 +6,8 @@ import asyncio
 import json
 import re
 import sys
+import time
+from collections import OrderedDict
 from datetime import date
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -22,6 +24,22 @@ _STANDARD = re.compile(r"\b(RFC|PEP)[- #]*(\d{1,5})\b", re.I)
 _FINANCIAL = re.compile(
     r"\b(?:10[\s-]?k|annual report|balance sheets?|financial statements?|fiscal year)\b", re.I
 )
+
+
+_INDEX_CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
+
+
+async def _catalog(url: str, deadline: float) -> str:
+    """Short-lived, anonymous publisher indexes only. No user search URLs."""
+    cached = _INDEX_CACHE.get(url)
+    if cached and time.monotonic() < cached[0]:
+        return cached[1]
+    text = await _read(url, deadline)
+    if 0 < len(text) <= 1_500_000:
+        _INDEX_CACHE[url] = (time.monotonic() + 300, text)
+        if len(_INDEX_CACHE) > 10:
+            _INDEX_CACHE.popitem(last=False)
+    return text
 
 
 async def _read(url: str, deadline: float) -> str:
@@ -129,7 +147,7 @@ async def _reports(query: str, deadline: float) -> list[Candidate]:
         terms = set(_issuer_words(name))
         matches = len(set(words) & terms)
         if matches:
-            choices.append((matches / len(terms), matches, name, a["href"]))
+            choices.append((matches, matches / len(terms), name, a["href"]))
     if not choices:
         # The company index also resolves trading symbols to expanded legal names.
         links = index.select('a[href^="/Company/"]')
@@ -142,23 +160,45 @@ async def _reports(query: str, deadline: float) -> list[Candidate]:
         url = urljoin(_REPORTS, a["href"])
         if urlsplit(url).netloc != urlsplit(_REPORTS).netloc:
             continue
-        if re.search(rf"[_-]{year}\.pdf$", url, re.I):
+        if re.search(rf"[_-]{year}(?:[_-][a-z0-9-]+)?\.pdf$", url, re.I):
             return [_item(url, f"{issuer} {year} Annual Report", company.get_text(" ", strip=True)[:300])]
     return []
 
 
 async def _peps(query: str, deadline: float) -> list[Candidate]:
-    payload = json.loads(await _read("https://peps.python.org/api/peps.json", deadline))
-    terms = set(query_terms(query)) - {"python", "pep", "proposal", "enhancement"}
+    payload = json.loads(await _catalog("https://peps.python.org/api/peps.json", deadline))
+
+    def topic(text: str) -> set[str]:
+        tokens = set(re.findall(r"[a-z]+", text.lower()))
+        return {re.sub(r"(?:ing|als?|ed|s)$", "", t) for t in tokens if len(t) > 2} - {
+            "python",
+            "pep",
+            "propos",
+            "enhancement",
+            "the",
+            "for",
+            "and",
+            "from",
+            "with",
+            "use",
+        }
+
+    terms = topic(query)
+    if re.search(r"\balias(?:es)?\b", query, re.I) and any(
+        w in terms for w in ("generic", "statement", "syntax")
+    ):
+        # Generic declarations are indexed under type parameters in technical indexes.
+        terms.update({"parameter", "syntax", "type"})
     found = []
     for p in payload.values():
         if p.get("status") not in {"Final", "Accepted", "Active", "Provisional"}:
             continue
-        overlap = terms.intersection(query_terms(p["title"]))
+        overlap = terms.intersection(topic(p["title"]))
         if overlap:
             item = _item(p["url"], f"PEP {p['number']} - {p['title']}", p["status"])
-            found.append((len(overlap), item))
-    return [item for _, item in sorted(found, key=lambda x: -x[0])[:5]]
+            found.append((len(overlap) + len(overlap) / max(1, len(topic(p["title"]))), item))
+    best = sorted(found, key=lambda x: -x[0])
+    return [item for score, item in best[:2] if score >= best[0][0] * 0.85]
 
 
 async def _index(url: str, query: str, deadline: float) -> list[Candidate]:
@@ -183,7 +223,7 @@ async def _index(url: str, query: str, deadline: float) -> list[Candidate]:
 
 
 _HISTORIES = {
-    "go": "https://go.dev/doc/devel/release",
+    "go": "https://go.dev/blog/all",
     "ruby": "https://www.ruby-lang.org/en/downloads/releases/",
     "sqlite": "https://www.sqlite.org/chronology.html",
     "django": "https://www.djangoproject.com/download/",
@@ -193,12 +233,23 @@ _HISTORIES = {
 async def _release_history(product: str, query: str, deadline: float) -> list[Candidate]:
     """Read official release indexes. Preserve dated source links, excluding previews."""
     url = _HISTORIES[product]
-    soup = BeautifulSoup(await _read(url, deadline), "lxml")
+    soup = BeautifulSoup(await _catalog(url, deadline), "lxml")
     if not soup.title:
         return []
     index = _item(url, soup.title.get_text(" ", strip=True))
     if product == "go":
-        return [index]  # Stable dates and notes are on the same page.
+        announcements = []
+        cutoff = extract_iso_date(query) or date.today().isoformat()
+        for a in soup.select('a[href^="/blog/go"]'):
+            title = a.get_text(" ", strip=True)
+            if not re.fullmatch(r"/blog/go\d+\.\d+", a["href"]):
+                continue
+            published = extract_iso_date(a.parent.get_text(" ", strip=True))
+            if published and published <= cutoff:
+                item = _item(urljoin(url, a["href"]), title)
+                item["date"] = published
+                announcements.append(item)
+        return sorted(announcements, key=lambda x: x["date"] or "", reverse=True)[:4] or [index]
     if product == "django":
         # Project pages list the latest patch per series. Resolve the initial notes.
         series = []
@@ -264,8 +315,179 @@ async def _release_history(product: str, query: str, deadline: float) -> list[Ca
     return entries[:5] or [index]
 
 
-async def lookup(query: str, deadline: float) -> list[Candidate]:
+async def _proceedings(venue: str, deadline: float) -> list[Candidate]:
+    base = "https://aclanthology.org"
+    index = BeautifulSoup(await _catalog(f"{base}/venues/{venue}/", deadline), "lxml")
+    volumes = {}
+    for link in index.select('a[href^="/volumes/"]'):
+        match = re.fullmatch(r"/volumes/(\d{4})\.([a-z]+)-long/", link["href"])
+        if match and match[2] == venue:
+            volumes[match[1]] = link.get_text(" ", strip=True)
+
+    async def front(year: str):
+        path = f"{base}/{year}.{venue}-long.0/"
+        soup = BeautifulSoup(await _read(path, deadline), "lxml")
+        pdf = soup.select_one('a[href$=".pdf"]')
+        if not pdf or not soup.title or "front matter" not in soup.title.get_text().lower():
+            return None
+        url = urljoin(path, pdf["href"])
+        if urlsplit(url).hostname == "aclanthology.org":
+            return _item(url, f"{year} {volumes[year]} — Front Matter")
+        return None
+
+    results = await asyncio.gather(
+        *(front(y) for y in sorted(volumes, reverse=True)[:2]), return_exceptions=True
+    )
+    return [x for x in results if isinstance(x, dict)]
+
+
+def _english(field: dict | None) -> str:
+    return (field or {}).get("en", "")
+
+
+async def _awards(query: str, deadline: float) -> list[Candidate]:
+    """Find awards by year, category, names and citation language in the public API."""
+    catalog = json.loads(await _catalog("https://api.nobelprize.org/2.1/nobelPrizes?limit=1000", deadline))
+    terms = set(query_terms(query)) - {
+        "prize",
+        "prizes",
+        "nobel",
+        "laureate",
+        "laureates",
+        "award",
+        "born",
+        "year",
+        "birth",
+        "first",
+        "co-laureate",
+        "shared",
+        "winner",
+        "winners",
+        "date",
+        "who",
+        "science",
+    }
+    years = set(re.findall(r"\b(?:19|20)\d{2}\b", query))
+    ranked = []
+    for award in catalog["nobelPrizes"]:
+        year = award["awardYear"]
+        if years and year not in years:
+            continue
+        category = _english(award["category"])
+        people = award.get("laureates") or []
+        if not people:
+            continue
+        names = " ".join(_english(p.get("fullName") or p.get("orgName")) for p in people)
+        reason = " ".join(_english(p.get("motivation")) for p in people)
+        name_hits = set(query_terms(names)) & terms
+        reason_hits = set(query_terms(reason)) & terms
+        category_hit = bool(terms & set(query_terms(category)))
+        if not (name_hits or reason_hits or (category_hit and years)):
+            continue
+        score = 5 * len(name_hits) + 3 * len(reason_hits) + 3 * category_hit
+        slug = category.lower().split()[0]
+        if "medicine" in category.lower():
+            slug = "medicine"
+        if not re.fullmatch("[a-z]+", slug):
+            continue
+        url = f"https://www.nobelprize.org/prizes/{slug}/{year}/summary/"
+        ranked.append((score, year, url, category))
+    if not ranked:
+        return []
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    _, year, url, category = ranked[0]
+    soup = BeautifulSoup(await _read(url, deadline), "lxml")
+    facts = {}
+    for link in soup.select('a[href$="/facts/"]'):
+        target = urljoin(url, link["href"])
+        name = link.get_text(" ", strip=True)
+        if name and urlsplit(target).hostname == "www.nobelprize.org" and f"/{year}/" in target:
+            facts.setdefault(target, _item(target, f"{name} - Nobel Prize {category} {year}"))
+    return list(facts.values())[:4]
+
+
+# Provider documentation roots. Enumerate real publisher links rather than
+# synthesizing pricing, resource limits or security claims.
+_DOCS = {
+    "developers.cloudflare.com": ("https://developers.cloudflare.com/workers/llms.txt", "cloudflare workers"),
+    "docs.aws.amazon.com": ("https://docs.aws.amazon.com/lambda/latest/dg/llms.txt", "lambda"),
+    "docs.cloud.google.com": (
+        "https://docs.cloud.google.com/run/docs/overview/what-is-cloud-run",
+        "cloud run",
+    ),
+}
+
+
+async def _provider_docs(query: str, role: str, deadline: float) -> list[Candidate]:
+    q = query.casefold()
+    audience = role.casefold()
+    for domain, (index, product) in _DOCS.items():
+        if not re.search(rf"\b{re.escape(product)}\b", q):
+            continue
+        if product == "lambda" and not re.search(r"\b(?:aws|amazon)\b", q):
+            continue
+        if domain == "docs.aws.amazon.com" and re.search("finance|pricing|billing|cost", audience):
+            index = "https://aws.amazon.com/lambda/"
+        data = await _catalog(index, deadline)
+        if index.endswith(".txt"):
+            links = re.findall(r"\[([^\]\n]+)\]\((https://[^ )]+)\)", data)
+        else:
+            links = [
+                (a.get_text(" ", strip=True), urljoin(index, a["href"]))
+                for a in BeautifulSoup(data, "lxml").select("a[href]")
+            ]
+        finance = re.search(r"finance|billing|price|pricing|cost|budget", audience)
+        security = re.search(r"security|security review|isolation|encryption", audience)
+        topics = (
+            ("pricing", "cost", "billing")
+            if finance
+            else (
+                "securing environment",
+                "security model",
+                "security design",
+                "encryption",
+                "isolation",
+                "security",
+            )
+            if security
+            else ("memory limits", "limits", "quotas", "resources", "configuration")
+        )
+        found = {}
+        for label, href in links:
+            if urlsplit(href).hostname not in {domain, "aws.amazon.com", "cloud.google.com"}:
+                continue
+            lower = label.casefold()
+            hit = next((i for i, topic in enumerate(topics) if topic in lower), None)
+            if hit is None or not label:
+                continue
+            url = href.split("#")[0].replace("/index.md", "/")
+            if url.endswith(".md"):
+                url = url[:-3] + ".html"
+            score = (len(topics) - hit) * 5 + (5 if lower in topics else 0)
+            if lower.startswith(product + " "):
+                score += 8
+            if "/services/" in url or "/platform/" in url or f"/{product}/" in url:
+                score += 3
+            if "/jobs/" in url or "/workerpools/" in url or "/ci-cd/" in url or "managed-instances" in url:
+                score -= 5
+            found.setdefault(url, (score, _item(url, f"{product.title()} — {label}")))
+        if found:
+            best = sorted(found.values(), key=lambda v: -v[0])
+            return [best[0][1]]
+    return []
+
+
+async def lookup(query: str, deadline: float, *, role: str | None = None) -> list[Candidate]:
     """Use exact references when available, otherwise search relevant source catalogs."""
+    if role:
+        docs = await _provider_docs(query, role, deadline)
+        if docs:
+            return docs
+    if re.search(r"\bnobel\b", query, re.I):
+        return await _awards(query, deadline)
+    venue = re.search(r"\b(ACL|EMNLP|NAACL|EACL|COLING)\b", query, re.I)
+    if venue and re.search(r"proceedings|conference|papers?|accepted|front matter", query, re.I):
+        return await _proceedings(venue[1].lower(), deadline)
     refs = []
     for match in _CASE.finditer(query):
         volume, reporter, page = match.groups()
@@ -288,14 +510,14 @@ async def lookup(query: str, deadline: float) -> list[Candidate]:
         for name in _HISTORIES:
             if re.search(rf"\b{name}\b", query, re.I):
                 return await _release_history(name, query, deadline)
+    if re.search(r"\bpeps?\b|python .{0,30}proposal|proposal .{0,25}python", query, re.I):
+        return await _peps(query, deadline)
     if re.search(r"\bpython\b", query, re.I):
         for name in re.findall(r"\b[a-z][a-z0-9_]*(?:\.[a-z_]\w*)*\b", query.lower()):
             if name in sys.stdlib_module_names and len(name) > 1:
                 return await _reference(f"https://docs.python.org/3/library/{name}.html", name, deadline)
-    if _FINANCIAL.search(query):
+    if _FINANCIAL.search(query) or re.search(r"\bFY\s*\d{4}\b", query, re.I):
         return await _reports(query, deadline)
-    if re.search(r"\bpep[s]?\b|python enhancement proposal", query, re.I):
-        return await _peps(query, deadline)
     if re.search(r"\bIANA\b", query, re.I):
         return await _index("https://www.iana.org/protocols", query, deadline)
     pg = re.search(r"\bpostgres(?:ql)?\s*(\d{1,2})?\b", query, re.I)

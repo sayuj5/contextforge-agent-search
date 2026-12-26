@@ -131,6 +131,83 @@ async def _search_wikipedia(
     return candidates
 
 
+def _topic(query: str) -> str:
+    """Recover a name or title from a question without losing initials or accents."""
+    clean = re.sub(
+        r"^(?:when|where|who|what|which|how)\s+(?:(?:is|the|was|did|were|of|name|date|year)\s+)*",
+        "",
+        query,
+        flags=re.I,
+    )
+    clean = re.sub(
+        r"^(?:(?:birth|death|founding|launch|opening|dedication|construction)\s+)?(?:date|year|name)\s+(?:of|for)\s+",
+        "",
+        clean,
+        flags=re.I,
+    )
+    candidate = re.split(
+        r"(?:'s|’s)?\s+(?:was |is |were )?(?:born|birth(?:day)?|died|death|founded|founding|"
+        r"dedicated|dedication|opened|opening|launch(?:ed)?|established|original designer|"
+        r"named|namesake|designer|designed by|architect|biography|date of|year of|history)\b",
+        clean,
+        maxsplit=1,
+        flags=re.I,
+    )[0].strip(" ?,\"'")
+    return candidate if len(candidate) >= 3 else query
+
+
+async def _titles(client: httpx.AsyncClient, query: str, timeout: float) -> list[Candidate]:
+    """Resolve exact encyclopedia titles, following documented redirects only."""
+    topic = _topic(query)
+    possible = [topic]
+    year = re.search(r"\b(?:19|20)\d{2}\b", query)
+    if (
+        year
+        and re.search(r"olympi\w+", query, re.I)
+        and re.search(r"medals?|silver|bronze|gold", query, re.I)
+    ):
+        season = "Winter" if "winter" in query.lower() else "Summer"
+        possible.append(f"{year[0]} {season} Olympics medal table")
+    if year and re.search(r"\bFIFA World Cup\b", query, re.I):
+        possible.append(f"{year[0]} FIFA World Cup")
+    if year and re.search(r"\bcensus\b", query, re.I):
+        countries = re.findall(r"\b(?:[A-Z][a-z]+(?: [A-Z][a-z]+)*)\b", query)
+        for name in countries[:3]:
+            possible.append(f"{year[0]} {name} census")
+    titles = [s[0].upper() + s[1:] for s in possible if 0 < len(s) <= 125 and "|" not in s]
+    if not titles:
+        return []
+    resp = await client.get(
+        "https://en.wikipedia.org/w/api.php",
+        params={
+            "action": "query",
+            "format": "json",
+            "formatversion": 2,
+            "redirects": 1,
+            "titles": "|".join(titles),
+            "prop": "pageprops",
+            "ppprop": "disambiguation",
+        },
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    matches = []
+    for p in resp.json().get("query", {}).get("pages", []):
+        if "missing" in p or "invalid" in p or p.get("ns") != 0 or "disambiguation" in p.get("pageprops", {}):
+            continue
+        title = p["title"]
+        slug = quote(title.replace(" ", "_"), safe="()_,-")
+        matches.append(
+            Candidate(
+                url=f"https://en.wikipedia.org/wiki/{slug}",
+                title=title + " - Wikipedia",
+                snippet="",
+                date=None,
+            )
+        )
+    return matches
+
+
 def _focus(query: str) -> str:
     """Shorten long natural-language questions for full-text search recall."""
     words = [
@@ -195,7 +272,7 @@ async def public_discover(
         return []
     try:
         async with asyncio.timeout(min(9.0, timeout * 0.75)):
-            primary = await catalogs.lookup(query, end)
+            primary = await catalogs.lookup(query, end, role=role)
         if primary:
             return primary
     except (EngineError, TimeoutError, ValueError, KeyError, TypeError):
@@ -207,10 +284,13 @@ async def public_discover(
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
     async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
         calls = [
+            _titles(client, query, remaining),
             _search_wikipedia(client, query, remaining),
             _search_duckduckgo(client, effective_query, min(3, remaining)),
         ]
-        focus = _focus(query)
+        focus = _topic(query)
+        if focus == query:
+            focus = _focus(query)
         if focus and focus != query.lower():
             calls.append(_search_wikipedia(client, focus, remaining))
         tasks = [asyncio.create_task(c) for c in calls]
@@ -222,6 +302,9 @@ async def public_discover(
                     task.cancel()
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
+    # An exact title is preferable to incidental mentions scattered across lists.
+    if isinstance(results[0], list) and len(results[0]) == 1:
+        return results[0]
     unique: dict[str, Candidate] = {}
     for batch in results:
         if isinstance(batch, list):
