@@ -44,6 +44,23 @@ async def search(query="Cedar ferry weekend", url=ROOT + "/catalog"):
     )
 
 
+async def test_crawler_identifies_itself_on_every_hop(isolate):
+    seen = []
+
+    def serve(req):
+        seen.append(req.headers["user-agent"])
+        if req.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "/article"})
+        return html("<main>Public article</main>")
+
+    isolate(serve)
+    await fetch(ROOT + "/start")
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert seen[0].startswith("ContextForgeBot/")
+    assert "https://github.com/sayuj5/contextforge-agent-search" in seen[0]
+    assert f"httpx/{httpx.__version__}" in seen[0]
+
+
 async def test_cedar(isolate):
     def serve(req):
         if req.url.path == "/catalog":

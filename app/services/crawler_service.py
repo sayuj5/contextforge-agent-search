@@ -23,6 +23,10 @@ from app.utils.url_utils import PublicNetwork, checked_url, origin
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_RESULTS = 40
+USER_AGENT = (
+    "ContextForgeBot/1.0 (+https://github.com/sayuj5/contextforge-agent-search) "
+    f"httpx/{httpx.__version__}"
+)
 HTML = {"text/html", "application/xhtml+xml"}
 _GATE = WeakValueDictionary()
 _IN_CRAWLER = ContextVar("contextforge_retrieval", default=False)
@@ -185,7 +189,7 @@ class _Session:
         self.supplied = ""
 
     def _build(self, url: str, data: str | None, timeout: float) -> httpx.Request:
-        headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "ContextForge/1"}
+        headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": USER_AGENT}
         if data is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         req = httpx.Request(

@@ -47,7 +47,9 @@ C should retain the requested URL for citations and use the final URL for relati
 
 ## Testing and limits
 
-The initial crawler suite passed 29 tests with zero failures or skips on Windows. HTTPX fixtures cover forms, redirects, malformed HTML, JSON, dates, isolation, synthetic login, deadlines, cleanup and response limits. A real headless Chromium-family browser ran the script-only forum, reply button and dynamic results fixtures. HTTP traffic in those tests was mocked. A separate HTTPS fetch of the public benchmark guide succeeded. No organizer account was used.
+All 30 crawler tests passed on Windows. HTTPX fixtures cover forms, redirects, crawler identification, malformed HTML, JSON, dates, isolation, synthetic login, deadlines, cleanup and response limits. A real headless Chromium-family browser ran the script-only forum, reply button and dynamic results fixtures. HTTP traffic in those tests was mocked. No organizer account was used.
+
+The crawler identifies itself as ContextForgeBot with the project URL and HTTPX version on every hop. Keep this contact information current. See the [Wikimedia User-Agent policy](https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy). A denied request still raises a blocked error.
 
 - Retrieval allows five redirects, four concurrent requests per host, one retry for transient GET failures, and 4 MiB each of compressed and decoded data. New connections resolve and validate all addresses before connecting to a checked IP. Search and authenticated requests stay on their original origin.
 - Account support requires a matching HTTPS organizer test-site login URL and either a supplied cookie header value or a visible username/password POST form. SSO, MFA and cross-origin login are unsupported. Real organizer login remains unverified.
@@ -63,7 +65,7 @@ export ENGINE_CMD="python -m uvicorn app.main:app --host 127.0.0.1 --port 8787" 
 MODE=check QUERY="${QUERY:?Set a supported source-free query}" bash "${RUNNER:?Set the path to run-benchmark.sh}"
 ```
 
-The initial local check stopped because Uvicorn could not import `app.main`. The runner omits `source` from `/find`, then inspects and opens the first slice. Rerun after integration and verify `Engine smoke check passed.` Run the source-specific Cedar test separately. Only the designated human operator starts scored runs.
+The runner omits `source` from `/find`, then inspects and opens the first slice. On 26 December 2026 a local harness loaded the Farhan crawler alongside Sayuj `a027f67` and Debojyoti `23268bb` from separate directories. The official runner printed `Engine smoke check passed.` for both “Python asyncio” and “Beautiful Soup Python documentation”. The combined suite had 65 passes and two explicit skips. The separate Cedar route check preserved the weekend slice ID across a weekday inspection. Rerun after integration. Only the designated human operator starts scored runs.
 
 ## For judges
 
