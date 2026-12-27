@@ -205,6 +205,9 @@ def _role_alignment(role: str | None, url: str, title: str, snippet: str) -> flo
     haystack = f"{url} {title} {snippet}".lower()
     words = set(re.findall(r"\w+", haystack)) | set(re.findall(r"[\w-]+", haystack))
     hits = sum(1 for kw in keywords if kw in words)
+    if keywords in (_ROLE_KEYWORDS["education"], _ROLE_KEYWORDS["planner"], _ROLE_KEYWORDS["relief"]):
+        direct = set(_tokenize(role)) & words & set(keywords)
+        return min(1.0, 0.04 + 0.22 * min(3, hits) + 0.30 * bool(direct))
     return min(1.0, 0.12 + 0.48 * bool(hits) + 0.14 * hits)
 
 
@@ -323,6 +326,10 @@ async def rank(
             + rel_gate * (0.20 * auth + 0.86 * role_score + 0.18 * fresh)
             - penalty
         )
+        if role and _resolve_role_keywords(role) in (
+            _ROLE_KEYWORDS["education"], _ROLE_KEYWORDS["planner"], _ROLE_KEYWORDS["relief"]
+        ):
+            combined += 1.3 * role_score
         trust = round(max(0.0, min(1.0, 0.50 * auth + 0.25 * fresh + 0.25 * bm25 - penalty)), 3)
 
         norm_date = normalize_date_str(cand.get("date"))

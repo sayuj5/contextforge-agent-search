@@ -63,11 +63,13 @@ def _attribute(doc: Document, key: str) -> Evidence | None:
                 ):
                     if key not in {"design", "name"} and not _YEAR.search(cells[1]):
                         continue
-                    matches.append((105 - pos * 0.1, ev, line))
+                    matches.append((150 - pos * 0.1, ev, line))
             continue
         if pos > 120:
             continue
-        for paragraph in ev["content"].splitlines():
+        for paragraph in re.split(
+            r"\n+|(?<!\b[A-Z]\.)(?<=[.!?])(?:\[\d+\])*\s+(?=[A-Z][a-z])", ev["content"]
+        ):
             if not 35 <= len(paragraph) <= 1150:
                 continue
             if key == "name":
@@ -95,11 +97,15 @@ def _attribute(doc: Document, key: str) -> Evidence | None:
                 and "named after" not in paragraph.lower()
             ):
                 score -= 30
+            if key == "opening" and "officially opened" in paragraph.lower():
+                score += 26
             matches.append((score, ev, paragraph))
     if not matches:
         return None
     matches.sort(key=lambda x: -x[0])
     parts = [matches[0][1:]]
+    if key not in {"design", "name"}:
+        return _section(doc, key, label, parts)
     # Pair a terse infobox with an independent sentence about the same event.
     if parts[0][0]["kind"] == "table":
         years = set(_YEAR.findall(parts[0][1]))
@@ -125,12 +131,12 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
     def paragraphs(pattern):
         for ev in sections:
             for text in ev["content"].split("\n\n"):
-                if key == "compatibility":
+                if key in {"compatibility", "cpu", "encryption"}:
                     text = " ".join(text.split())
                 if re.search(pattern, text, re.I) and len(text) <= 1050:
                     yield ev, text
 
-    if key == "resources":
+    if key in {"resources", "cpu"}:
         for ev in doc["slices"]:
             if ev["kind"] != "table" or has_live_instruction(ev):
                 continue
@@ -142,16 +148,40 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 if re.match(r"\| (?:Function )?(?:memory(?: allocation)?|CPU time) \|", line, re.I)
             ]
             if headers and rows and any("memory" in row.lower() for row in rows):
-                return _section(doc, key, title, [(ev, "\n".join(headers + rows))])
+                # Avoid unrelated numbers in long quota footnotes.
+                rows = [re.split(r"\s+Note:\s+", line)[0].rstrip(" |") + " |" for line in rows]
+                parts = [(ev, "\n".join(headers + rows))]
+                if key == "cpu" and any("cpu time" in row.lower() for row in rows):
+                    for source, text in paragraphs(r"(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)"):
+                        relevant = re.search(
+                            r"[^.]*\b(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)\.", text, re.I
+                        )
+                        if relevant:
+                            parts.append((source, relevant[0].strip()))
+                            break
+                return _section(doc, key, title, parts)
     if key == "allowance":
         offer = next(paragraphs(r"free tier includes.{0,130}requests|requests.{0,20}free per month"), None)
         if offer:
+            numeric = next(paragraphs(r"free tier provides \d+ million requests per month"), None)
+            if numeric:
+                phrase = re.search(r"free tier provides \d+ million requests per month", numeric[1], re.I)
+                if phrase:
+                    return _section(doc, key, title, [offer, (numeric[0], phrase[0])])
             return _section(doc, key, title, [offer])
     if key == "encryption":
         default = next(paragraphs(r"by default,.{0,50}(?:uses|encrypts)"), None)
         option = next(paragraphs(r"(?:provide|specify|choose).{0,40}customer managed key"), None)
         if default and option:
-            return _section(doc, key, title, [default, option])
+            return _section(
+                doc,
+                key,
+                title,
+                [
+                    (ev, re.split(r"(?<=[.!?])\s+(?:You might|If this default)", content)[0])
+                    for ev, content in (default, option)
+                ],
+            )
     if key == "pricing":
         charge = next(paragraphs(r"minimum (?:monthly )?(?:fee|charge)"), None)
         prices = next(
@@ -167,6 +197,14 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
             None,
         )
         if charge and prices:
+            rows = [
+                line.strip("|").split("|") for line in prices["content"].splitlines() if line.startswith("|")
+            ]
+            if rows:
+                col = next((i for i, cell in enumerate(rows[0]) if "requests" in cell.lower()), None)
+                if col and all(len(line) > col for line in rows):
+                    rates = "\n".join(f"|{line[0]}|{line[col]}|" for line in rows)
+                    return _section(doc, key, title, [(charge[0], charge[1].split(". ")[0]), (prices, rates)])
             return _section(doc, key, title, [charge, (prices, prices["content"])])
     if key == "isolation":
         boundary = next(paragraphs(r"isolated from each other"), None) or next(
@@ -183,6 +221,22 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
         )
         if boundary and patches:
             return _section(doc, key, title, [boundary, patches])
+    if key == "acceptance":
+        candidates = []
+        for ev in sections:
+            for sentence in re.split(r"(?<=[.!?])\s+", " ".join(ev["content"].split())):
+                if not re.search(r"\bmain conference\b", sentence, re.I):
+                    continue
+                if not re.search(
+                    r"accepted\s+[\d,]+|[\d,]+\s+papers?\s+(?:were\s+)?accepted", sentence, re.I
+                ):
+                    continue
+                score = 3 * bool(re.search(r"in total|acceptance rate", sentence, re.I))
+                score += int("findings" in sentence.lower())
+                candidates.append((score, ev, sentence))
+        if candidates:
+            _, ev, text = max(candidates, key=lambda entry: entry[0])
+            return _section(doc, key, title, [(ev, ev["title"] + "\n" + text)])
     if key == "compatibility":
         relevant = [
             (ev, p)
@@ -193,7 +247,8 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
             annotation = next(paragraphs(r"starting with Python .{0,60}from __future__ import"), None)
             if annotation:
                 runtime = next(
-                    paragraphs(r"become generic using|runtime support|starting with Python .{0,45}built.in"), None
+                    paragraphs(r"become generic using|runtime support|starting with Python .{0,45}built.in"),
+                    None,
                 )
                 parts = relevant[:1] + [annotation] + ([runtime] if runtime else [])
             else:
@@ -297,6 +352,8 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
     if (url.hostname == "docs.aws.amazon.com" and "gettingstarted-limits" in url.path) or (
         url.hostname == "developers.cloudflare.com" and "/workers/platform/limits" in url.path
     ):
+        if url.hostname == "developers.cloudflare.com" and wanted("cpu", r"paid|cpu|milliseconds?|minutes?"):
+            return _publisher(doc, "cpu")
         if wanted("resources", r"memory|cpu|workers|lambda") and (
             requested_id
             or not re.search(r"\b(?:concurrency|timeout|storage|size|payload|duration)\b", query, re.I)
@@ -314,6 +371,15 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
         and wanted("encryption", r"keys?|kms|security|encrypt\w*|lambda")
     ):
         return _publisher(doc, "encryption")
+    if wanted("measurement", r"jobs?|queues?|benchmarks?|measured|throughput|latency"):
+        parts = [(ev, ev["content"]) for ev in doc["slices"] if not has_live_instruction(ev)]
+        if 1 < len(parts) <= 8 and any(
+            re.search(r"\b(?:jobs?|queues?|latency|throughput|measured)\b", text, re.I)
+            and re.search(r"\d", text)
+            for _, text in parts
+        ):
+            if view := _section(doc, "measurement", doc.get("title") or parts[0][0]["title"], parts):
+                return view
     for key, pattern in (
         ("notice", r"recall\w*|withdraw\w*|lots?|batch\w*"),
         ("advisory", r"deadline|admins?|administrators?|researchers?|test email"),
@@ -334,6 +400,12 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
             return _publisher(doc, "pricing")
         if "security" in url.path and wanted("isolation", "security|isolation|isolated|v8|patch\\w*|workers"):
             return _publisher(doc, "isolation")
+    if (
+        url.hostname == "aclanthology.org"
+        and url.path.endswith(".0.pdf")
+        and wanted("acceptance", r"accepted|acceptance|conference|proceedings|front matter|papers")
+    ):
+        return _publisher(doc, "acceptance")
     if url.hostname == "peps.python.org" and wanted(
         "compatibility", "annotations?|generic\\w*|built.ins|runtime"
     ):

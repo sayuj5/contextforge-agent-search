@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 import time
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -180,9 +180,37 @@ def _topic(query: str) -> str:
     return candidate if len(candidate) >= 3 else query
 
 
+def _entity_title(query: str) -> str:
+    """Resolve landmark titles surrounded by role, location or agency keywords."""
+    if not re.search(
+        r"\b(?:named|namesake|design\w*|architect|dedication|launch\w*|open\w*|founded)\b", query, re.I
+    ):
+        return ""
+    match = re.search(
+        r"\b(?:[A-Z][\w.-]* +){1,5}(?:Bridge|Observatory|University|Tower|Pyramid|"
+        r"Telescope|Museum|Monument|River|Cathedral|Palace|Hall|Station)\b"
+        r"|\b[A-Z][\w-]+ (?:of (?:the )?|d['’])[A-Z][\w-]+\b",
+        query,
+    )
+    if match:
+        return re.sub(r"^(?:(?:The|Who|When|Which|What|Give|In|For) )+", "", match[0])
+    return ""
+
+
+def _regional_subject(query: str) -> str:
+    match = re.search(
+        r"\b((?:longest|largest|tallest|highest|deepest) \w+) (?:located )?"
+        r"(?:entirely|wholly) (?:within|in) ([\w -]+?)(?=\s+(?:(?:is|was) )?"
+        r"(?:named|namesake|born|birth|and|who|that)\b|[?,.]|$)",
+        query,
+        re.I,
+    )
+    return f"{match[1]} entirely within {match[2]}" if match else ""
+
+
 async def _titles(client: httpx.AsyncClient, query: str, timeout: float) -> list[Candidate]:
     """Resolve exact encyclopedia titles, following documented redirects only."""
-    topic = _topic(query)
+    topic = _entity_title(query) or _topic(query)
     possible = [topic]
     year = re.search(r"\b(?:19|20)\d{2}\b", query)
     if (
@@ -290,6 +318,64 @@ def _leader_reference(query: str, results: list[Candidate]) -> str | None:
     return None
 
 
+def _biography_link(html: str, source: str, design: bool) -> Candidate | None:
+    """Resolve an explicitly attributed name, retaining source disambiguators."""
+    soup = BeautifulSoup(html, "lxml")
+    cue = r"designed by|original designer|architect" if design else r"named (?:for|after|in honou?r of)"
+    field = r"architects?|designer|designed by" if design else r"named (?:for|after)|namesake"
+    for node in [*soup.select("table.infobox tr"), *soup.select("p")[:100]]:
+        text = node.get_text(" ", strip=True)
+        if node.name == "tr":
+            head = node.find("th")
+            if not head or not re.fullmatch(field, head.get_text(" ", strip=True), re.I):
+                continue
+            tail = text
+        elif match := re.search(rf"\b(?:{cue})\b", text, re.I):
+            tail = text[match.end() : match.end() + 140].split(",")[0]
+        else:
+            continue
+        for anchor in node.select("a[href]"):
+            name = anchor.get_text(" ", strip=True)
+            if name not in tail or not re.fullmatch(r"[A-Z][\w.'’-]*(?: [\w.'’-]+){1,5}", name):
+                continue
+            target = urlparse(urljoin(source, anchor["href"]))
+            if (target.scheme, target.netloc) != ("https", "en.wikipedia.org"):
+                continue
+            slug = unquote(target.path.removeprefix("/wiki/")).replace("_", " ")
+            if not target.path.startswith("/wiki/") or not slug.startswith(name) or ":" in slug:
+                continue
+            if " " not in name or target.path == urlparse(source).path:
+                continue
+            return Candidate(
+                url=target._replace(fragment="", query="").geturl(),
+                title=slug + " - Wikipedia",
+                snippet="",
+                date=None,
+            )
+    return None
+
+
+async def _with_biography(items: list[Candidate], query: str, end: float) -> list[Candidate]:
+    if not re.search(r"\b(?:born|birth|biography)\b", query, re.I):
+        return items
+    design = bool(re.search(r"\b(?:design\w*|architect)\b", query, re.I))
+    if not design and not re.search(r"\b(?:named|namesake|gave (?:his|her|their) name)\b", query, re.I):
+        return items
+    deadline = min(end - 0.6, time.monotonic() + 4.5)
+    if deadline <= time.monotonic():
+        return items
+    try:
+        async with asyncio.timeout_at(deadline):
+            url = items[0]["url"]
+            html = await catalogs._catalog(url, deadline)
+            person = await asyncio.to_thread(_biography_link, html, url, design)
+            if person and person["url"] not in {item["url"] for item in items}:
+                return [person] if len(items) == 1 else [person, *items]
+    except (EngineError, TimeoutError, ValueError, OSError, httpx.HTTPError):
+        logger.debug("Linked biography unavailable")
+    return items
+
+
 async def public_discover(
     *,
     query: str,
@@ -329,7 +415,7 @@ async def public_discover(
             _search_wikipedia(client, query, remaining),
             _search_duckduckgo(client, effective_query, min(3, remaining)),
         ]
-        focus = _topic(query)
+        focus = _regional_subject(query) or _topic(query)
         if focus == query:
             focus = _focus(query)
         if focus and focus != query.lower():
@@ -350,13 +436,13 @@ async def public_discover(
                 if seconds > 0.2:
                     resolved = await _titles(client, name, seconds)
                     if resolved:
-                        return resolved
+                        return await _with_biography(resolved, query, end)
             except (EngineError, httpx.HTTPError, ValueError, KeyError, TypeError):
                 logger.debug("Related title unavailable")
 
     # An exact title is preferable to incidental mentions scattered across lists.
     if isinstance(results[0], list) and len(results[0]) == 1:
-        return results[0]
+        return await _with_biography(results[0], query, end)
     unique: dict[str, Candidate] = {}
     for batch in results:
         if isinstance(batch, list):

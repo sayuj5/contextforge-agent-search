@@ -100,6 +100,17 @@ def refine_score(
     # A holding should address the claim within one sentence. Repeated
     # generic opinion wording throughout a long paragraph is weak evidence.
     if "majority opinion" in title:
+        # Prompts often repeat the litigants before the reporter citation.
+        # Use the terms following it to distinguish the holding from recitals.
+        cite = re.search(r"\b\d+\s+u\.?\s*s\.?\s+\d+\b", q)
+        if cite:
+            focus = {w[:6] for w in tokenize_for_search(q[cite.end():]) if len(w) >= 5
+                     and w not in {"majority", "opinion", "holding", "court", "rule"}}
+            overlap = len({w[:6] for w in words} & focus)
+            if overlap >= 2 and _HOLDING.search(body):
+                score += 15 * overlap
+            if re.search(r'(?m)^>\s*[“"]?whereas\b', body):
+                score *= 0.08
         sequence = [w.rstrip("s") for w in terms if len(w) >= 4]
         pairs = set(zip(sequence, sequence[1:], strict=False))
         strongest = 0.0

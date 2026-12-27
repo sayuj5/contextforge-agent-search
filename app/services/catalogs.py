@@ -286,6 +286,22 @@ _HISTORIES = {
 }
 
 
+def _edition(items: list[Candidate], query: str) -> list[Candidate]:
+    """Select one relative position only after applying the date and series filters."""
+    recent = r"(?:most recent|latest|newest)"
+    if not re.search(rf"\b{recent}\b", query, re.I):
+        return items
+    if re.search(r"\b(?:two|both|2|compare|and (?:the )?(?:one|edition|previous|prior))\b", query, re.I):
+        return items
+    previous = re.search(
+        rf"\b(?:(?:previous|prior) to|(?:edition |release |one )?before|preceding)\s+(?:the )?{recent}\b"
+        rf"|\bsecond[- ]{recent}\b",
+        query,
+        re.I,
+    )
+    return items[1:2] if previous else items[:1]
+
+
 async def _release_history(product: str, query: str, deadline: float) -> list[Candidate]:
     """Read official release indexes. Preserve dated source links, excluding previews."""
     url = _HISTORIES[product]
@@ -444,6 +460,9 @@ async def _recipient_name(person: dict, gender: str, deadline: float) -> str:
 async def _awards(query: str, deadline: float) -> list[Candidate]:
     """Find awards by year, category, names and citation language in the public API."""
     catalog = json.loads(await _catalog("https://api.nobelprize.org/2.1/nobelPrizes?limit=1000", deadline))
+    # A later award may be described using the subject of the first award
+    # as context. Resolve the later citation, then intersect recipient IDs.
+    later = re.search(r"\b(?:later|subsequent|second)\b(.+)", query, re.I)
     terms = set(query_terms(query)) - {
         "prize",
         "prizes",
@@ -468,6 +487,22 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
     earliest = re.search(r"\b(?:first|earliest|inaugural)\b", query, re.I)
     # Weight distinctive citation terms above words repeated in the category
     # and the motivation. Resolve ties by year only after comparing the facts.
+    prior_ids = set()
+    if later:
+        earlier_terms = _award_terms(query[: later.start()]) - {
+            "nobel",
+            "co",
+            "laureat",
+            "prize",
+            "award",
+            "physics",
+        }
+        for award in catalog["nobelPrizes"]:
+            for person in award.get("laureates", []):
+                citation = _award_terms(_english(person.get("motivation")))
+                if person.get("id") and earlier_terms & citation:
+                    prior_ids.add((person["id"], award["awardYear"]))
+    repeat = {}
     category_words = set()
     records = []
     frequency: Counter[str] = Counter()
@@ -485,6 +520,12 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
         category_words.update(category_terms)
         citation = _award_terms(reason)
         frequency.update(citation)
+        if later and citation & _award_terms(later[1]):
+            repeat[year, category] = [
+                _normalized_words(_english(p.get("knownName") or p.get("fullName")))
+                for p in people
+                if any(pid == p.get("id") and previous < year for pid, previous in prior_ids)
+            ]
         records.append((year, category, category_terms, names, citation))
     focus = _award_terms(" ".join(sorted(terms - category_words)))
     ranked = []
@@ -498,6 +539,8 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
             continue
         weight = sum(1 + math.log((len(records) + 1) / (frequency[t] + 1)) for t in sorted(reason_hits))
         score = 8 * len(name_hits) + weight + 5 * category_hit
+        if repeat.get((year, category)):
+            score += 24
         slug = category.lower().split()[0]
         if "medicine" in category.lower():
             slug = "medicine"
@@ -526,6 +569,10 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
         if name and urlsplit(target).hostname == "www.nobelprize.org" and f"/{year}/" in target:
             facts.setdefault(target, _item(target, f"{name} - Nobel Prize {category} {year}"))
     results = list(facts.values())[:4]
+    if linked := repeat.get((year, category)):
+        shared = [item for item in results if _normalized_words(item["title"].split(" - ")[0]) in linked]
+        if shared:
+            return shared
     if len(results) > 1 and re.search(r"\b(?:birth|born|birthplace)\b", query, re.I):
         # Use birth metadata only. Death locations and later affiliations
         # can otherwise match the wrong person in the same award.
@@ -667,7 +714,7 @@ async def lookup(query: str, deadline: float, *, role: str | None = None) -> lis
         return await _awards(query, deadline)
     venue = re.search(r"\b(ACL|EMNLP|NAACL|EACL|COLING)\b", query, re.I)
     if venue and re.search(r"proceedings|conference|papers?|accepted|front matter", query, re.I):
-        return await _proceedings(venue[1].lower(), deadline)
+        return _edition(await _proceedings(venue[1].lower(), deadline), query)
     refs = []
     for match in _CASE.finditer(query):
         volume, reporter, page = match.groups()
@@ -695,9 +742,9 @@ async def lookup(query: str, deadline: float, *, role: str | None = None) -> lis
                 for item in notes:
                     if item["date"] and item["date"] not in item["title"]:
                         item["title"] = f"{item['title']} ({item['date']})"
-                return notes
+                return _edition(notes, query)
     if re.search(
-        r"\bpeps?\b|python .{0,30}proposal|proposal .{0,25}python|"
+        r"\bpeps?\b|\baccepted python\b.{0,90}\b(?:deprecat\w*|remov\w*|retir\w*)\b|python .{0,30}proposal|proposal .{0,25}python|"
         r"\bpython\b.{0,80}\b(?:generics?|type aliases|type alias|type parameters?)\b",
         query,
         re.I,
