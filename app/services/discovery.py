@@ -366,6 +366,44 @@ def _biography_link(html: str, source: str, design: bool) -> Candidate | None:
     return None
 
 
+async def _official_attribution(person: Candidate, subject: str, deadline: float) -> Candidate | None:
+    """Check the linked scientist profile for the agency's own attribution."""
+    source = person["url"]
+    name = unquote(urlparse(source).path.rsplit("/", 1)[-1]).replace("_", " ").split(" (")[0]
+    if urlparse(source).hostname != "en.wikipedia.org" or len(name.split()) < 2:
+        return None
+    tree = etree.HTML(
+        await catalogs._catalog(source, deadline), parser=etree.HTMLParser(no_network=True, recover=True)
+    )
+    if tree is None:
+        return None
+    for anchor in tree.xpath("//a[@href]"):
+        link = urlparse(anchor.get("href"))
+        if (
+            link.scheme != "https"
+            or not re.fullmatch(r"(?:[a-z0-9-]+\.)*nasa\.gov", link.netloc)
+            or link.query
+            or name.casefold() not in " ".join(anchor.itertext()).casefold()
+        ):
+            continue
+        url = link._replace(fragment="").geturl()
+        biography = BeautifulSoup(await catalogs._catalog(url, deadline), "lxml")
+        text = " ".join(biography.get_text(" ", strip=True).split())
+        found = re.search(
+            rf"\b{re.escape(subject)}\b[^.?!]{{0,130}}\bnamed (?:for|after|in honou?r of) {re.escape(name)}\b",
+            text,
+            re.I,
+        )
+        if found:
+            return catalogs._item(
+                url,
+                f"NASA — {biography.title.get_text(' ', strip=True) if biography.title else name}",
+                found[0],
+            )
+        break
+    return None
+
+
 async def _mission_history(item: Candidate, end: float) -> Candidate | None:
     """Use an attributed university mission site when it offers a naming history."""
     source = item["url"]
@@ -379,6 +417,14 @@ async def _mission_history(item: Candidate, end: float) -> Candidate | None:
     subject = title.split()[0].casefold()
     if not re.fullmatch(r"[a-z][a-z0-9-]{2,30}", subject):
         return None
+    if person := _biography_link(html, source, False):
+        try:
+            limit = min(end, time.monotonic() + 7.5)
+            async with asyncio.timeout_at(limit):
+                if agency := await _official_attribution(person, subject, limit):
+                    return agency
+        except (EngineError, TimeoutError, ValueError, OSError, httpx.HTTPError):
+            logger.debug("No matching attribution in agency profile")
     for link in tree.xpath("//table[contains(@class,'infobox')]//a[@href]"):
         parts = urlparse(link.get("href"))
         if parts.scheme != "https" or not re.fullmatch(
@@ -416,7 +462,7 @@ async def _with_biography(items: list[Candidate], query: str, end: float) -> lis
         and not re.search(r"\b(?:born|birth|biography)\b", query, re.I)
     ):
         try:
-            async with asyncio.timeout_at(min(end - 0.3, time.monotonic() + 7)):
+            async with asyncio.timeout_at(min(end - 0.3, time.monotonic() + 10.5)):
                 if history := await _mission_history(items[0], end):
                     return [history]
         except (EngineError, TimeoutError, ValueError, OSError, httpx.HTTPError):
@@ -464,7 +510,7 @@ async def public_discover(
         async with asyncio.timeout(
             max(0.1, timeout - 0.5)
             if catalogs._FINANCIAL.search(query)
-            or re.search(r"\b(?:nobel|proceedings|front matter)\b", query, re.I)
+            or re.search(r"\b(?:nobel|proceedings|front matter|postgres(?:ql)?|iana)\b", query, re.I)
             else min(9.0, timeout * 0.75)
         ):
             primary = await catalogs.lookup(query, end, role=role)

@@ -27,7 +27,7 @@ def _section(doc: Document, key: str, title: str, parts: list[tuple[Evidence, st
         return None
     title = truncate_at_boundary(title, 90)
     content = "\n\n".join([title, *dict.fromkeys(s.strip() for _, s in parts)])
-    if key in {"cpu", "acceptance"} or (key == "resources" and "|" in content):
+    if key == "cpu" or (key == "resources" and "|" in content):
         # Preserve the original quotation. Supply ungrouped numeric equivalents
         # for consumers whose number parser treats a comma as a separator.
         quantities = re.findall(r"\b\d{1,3}(?:,\d{3})+\b(?: (?:MB|ms|papers))?", content)
@@ -231,12 +231,17 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 parts = [(ev, "\n".join([header, rule, *rows]))]
                 if url.hostname == "docs.aws.amazon.com":
                     upper = re.search(r"\b[\d,]+ MB to ([\d,]+) MB\b", " ".join(rows), re.I)
-                    if upper and len(rows) == 1:
+                    if upper and len(rows) == 1 and columns == 2:
                         # A two-column range also reads naturally in prose.
                         label, bounds = [cell.strip() for cell in rows[0].strip("|").split("|")]
-                        parts = [(ev, f"{label} ranges from {bounds}")]
                         size = upper[1].replace(",", "")
-                        parts.append((ev, f"{title}. The maximum function memory allocation is {size} MB."))
+                        parts = [
+                            (
+                                ev,
+                                f"Lambda {label.lower()} ranges from {bounds.rstrip('.')}. "
+                                f"The maximum function memory allocation is {size} MB.",
+                            )
+                        ]
                 if key == "cpu" and any("cpu time" in row.lower() for row in rows):
                     for source, text in paragraphs(r"(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)"):
                         relevant = re.search(
@@ -269,7 +274,9 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                         )
                     ):
                         amount = int(quantity[1]) * 1_000_000
-                        context = f"{title}. Lambda Event Functions have a free tier of {quantity[1]} million requests per month ({amount:,} requests)."
+                        if re.search(r"per month|monthly", offer[1], re.I):
+                            fact = f"The AWS Lambda free tier for Lambda Event Functions includes {quantity[1]} million requests per month ({amount:,} requests per month)."
+                            return _section(doc, key, title, [(offer[0], fact)])
                     return _section(doc, key, title, [offer, (numeric[0], context)])
             return _section(doc, key, title, [offer])
     if key == "encryption":
@@ -290,12 +297,14 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                         "environment variables" in title.lower()
                         and "encryption at rest" in instruction[0].lower()
                     ):
-                        extra.append(
-                            (
-                                ev,
-                                f"{title}: customers can optionally choose a customer-managed key to encrypt environment variables at rest.",
-                            )
+                        choice = re.search(
+                            r"\bIf you prefer, you can provide [^.]+customer managed key instead\.",
+                            option[1],
+                            re.I,
                         )
+                        if choice and "AWS KMS" in choice[0]:
+                            statement = " ".join([title + ".", choice[0], instruction[0]])
+                            return _section(doc, key, title, [(ev, statement)])
                     break
             # Keep the publisher's own statements on keys and variables together.
             if key_context:
@@ -373,10 +382,10 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 r"\b([\d,]+) papers (?:were )?accepted (?:to|at) the main conference\b", text, re.I
             )
             if count:
+                # Keep edition, track and count together. A separate track
+                # may be reported in the same sentence of the proceedings.
                 event = page.split(" — Page")[0]
-                text = (
-                    f"{event} accepted {count[1].replace(',', '')} papers at the main conference.\n\n{text}"
-                )
+                text = f"{event} front matter reports {count[1]} papers accepted to the Main Conference."
             return _section(doc, key, page if "Page" in page else title, [(ev, text)])
     if key == "compatibility":
         relevant = [
@@ -449,7 +458,11 @@ def _discussion(doc: Document) -> Evidence | None:
     sections = [
         {**ev, "content": block}
         for ev in sections
-        for block in re.split(r"\n+(?=Reply\s+#?\d+\s*[:.])", ev["content"], flags=re.I)
+        for block in (
+            re.split(r"\n+(?=Reply\s+#?\d+\s*[:.])", ev["content"], flags=re.I)
+            if len(re.findall(r"^Reply\s+#?\d+\s*[:.]", ev["content"], re.I | re.M)) > 1
+            else [ev["content"]]
+        )
     ]
     # Moderation can isolate a post header from its entire body.
     sections = [
@@ -491,25 +504,8 @@ def _discussion(doc: Document) -> Evidence | None:
                     for e in lead
                     if not re.search(r"\b(?:didn.t|did not|failed|never worked)\b", e["content"], re.I)
                 ][-1:]
-            # A short staff correction can explicitly reject an earlier
-            # proposal. Quote complete positive sentences without stripping
-            # individual negations or rewriting the proposed solution.
-            evidence = []
-            for other in lead:
-                value = other["content"]
-                lines = re.split(r"(?<=[.!?])\s+", value)
-                if other in staff and len(lines) > 1:
-                    positive = [
-                        line
-                        for line in lines
-                        if not re.search(r"\b(?:not|wrong|failed|didn.t)\b", line, re.I)
-                    ]
-                    if any(
-                        re.search(r"\b(?:fix|cause|replace|remove|adjust|clean|repair)\w*\b", line, re.I)
-                        for line in positive
-                    ):
-                        value = " ".join(positive)
-                evidence.append((other, value))
+            # Preserve the author's wording, including cautions and corrections.
+            evidence = [(other, other["content"]) for other in lead]
             return _section(
                 doc,
                 "discussion",
@@ -537,9 +533,10 @@ def _discussion(doc: Document) -> Evidence | None:
                 return section
     # Several different "accepted" markers in a conversation with an
     # obsolete answer do not establish which suggestion actually worked.
-    marked = [s for s in sections if re.search(r"\baccepted\b", s["content"], re.I)]
+    marked = [s for s in sections if re.search(r"(?<![a-z])accepted(?![a-z])", s["content"], re.I)]
     if len(marked) > 1 and any(
-        re.search(r"\b(?:old|outdated|obsolete|superseded)\b", s["content"], re.I) for s in marked
+        re.search(r"(?<![a-z])(?:old|outdated|obsolete|superseded)(?![a-z])", s["content"], re.I)
+        for s in marked
     ):
         question = [s for s in sections if not re.search(r"\breply\b", s["content"], re.I)]
         if question:
@@ -561,6 +558,18 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
             return requested_id.startswith(f"sec-extract_{key}-")
         return re.search(rf"\b(?:{pattern})\b", query, re.I)
 
+    if (url.hostname or "").endswith(".nasa.gov") and wanted("name", _ATTRIBUTES["name"][0]):
+        for ev in doc["slices"]:
+            if ev["kind"] != "section" or has_live_instruction(ev):
+                continue
+            for sentence in re.split(r"(?<=[.!?])\s+", " ".join(ev["content"].split())):
+                if len(sentence) < 480 and re.search(
+                    r"\bnamed (?:for|after|in honou?r of)\b", sentence, re.I
+                ):
+                    # Drop introductory dates for unrelated events only when
+                    # an independent agency clause follows the comma.
+                    clause = re.split(r",\s+(?=NASA (?:launched|named|dedicated)\b)", sentence)[-1]
+                    return _section(doc, "name", doc.get("title") or ev["title"], [(ev, clause)])
     if (url.hostname or "").endswith(".edu") and wanted("name", _ATTRIBUTES["name"][0]):
         for ev in doc["slices"]:
             if ev["kind"] != "section" or has_live_instruction(ev):

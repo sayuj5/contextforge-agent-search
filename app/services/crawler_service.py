@@ -858,6 +858,18 @@ async def fetch_page(*, url: str, account: Account | None, deadline: float) -> P
         if not text:
             raise _unsupported()
         if re.search(r"\b(?:sign in|log in|login) (?:is required )?to (?:view|see|read|access|continue)\b", text, re.I):
+            # A successful HTTP response can contain only a title, reply
+            # count and sign-in prompt. It has no evidence to open. Preserve
+            # public articles, tables and real posts next to a gated section.
+            content = soup.find("main") or soup
+            posts = content.select("article, .reply, .comment, .post, table, pre, [data-comment-id]")
+            visible = [
+                _text(block) for block in content.select("p, blockquote, li")
+                if not re.search(r"\b(?:sign in|log in|login)\b", _text(block), re.I)
+            ]
+            if (len(text) <= 340 and not any(len(t) >= 65 for t in visible)
+                    and not any(len(_text(post)) >= 140 or post.name in {"table","pre"} for post in posts)):
+                raise LoginRequired()
             warnings.append({"code": "login_required", "detail": "The source restricts some content to signed-in users."})
         return Page(
             url=url,

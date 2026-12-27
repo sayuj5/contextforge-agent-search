@@ -68,3 +68,46 @@ async def test_plain_quota_prose_binds_amount_to_units():
     result = select_extract(doc, "function memory")
     assert "|" not in result["content"] and "3210 MB" in result["content"] and "8 MB" in result["content"]
     assert result == select_extract(doc, requested_id=result["slice_id"])
+
+
+@pytest.mark.asyncio
+async def test_staff_label_stays_with_single_numbered_post():
+    doc = await document("<h1>Water under door</h1><h2>More replies</h2><p>Nothing posted yet.</p>")
+    sample = doc["slices"][0]
+    doc["slices"] = [
+        {
+            **sample,
+            "content": "Pat, staff\n\nYesterday\n\nReply 3. It is not wood rot. The cause is a worn seal. Fit a new seal.",
+        },
+        {**sample, "content": "Alex\n\nReply 4. The handle did not help."},
+        {**sample, "content": "Kim\n\nReply 5. New seal fixed it. Thank you."},
+    ]
+    result = select_extract(doc, "which fix worked?")
+    assert all(
+        t in result["content"] for t in ("staff", "Reply 3", "worn seal", "Fit a new seal", "fixed it")
+    )
+    assert "It is not wood rot" in result["content"] and "handle" not in result["content"]
+    assert result == select_extract(doc, requested_id=result["slice_id"])
+
+
+@pytest.mark.asyncio
+async def test_official_attribution_has_to_name_both_subject_and_person(monkeypatch):
+    person = {"url": "https://en.wikipedia.org/wiki/Eli_Stone"}
+    profile = "https://example.nasa.gov/research/stone.html"
+    pages = {
+        person["url"]: f'<a href="{profile}">Eli Stone</a>',
+        profile: "<title>Eli Stone</title><p>The Mira observatory was named after Eli Stone.</p>",
+    }
+
+    async def read(url, deadline):
+        return pages[url]
+
+    monkeypatch.setattr(catalogs, "_catalog", read)
+    end = time.monotonic() + 3
+    assert await discovery._official_attribution(person, "nova", end) is None
+    item = await discovery._official_attribution(person, "mira", end)
+    assert item and item["url"] == profile
+    doc = await document(pages[profile], profile)
+    result = select_extract(doc, "namesake")
+    assert "named after Eli Stone" in result["content"]
+    assert result == select_extract(doc, requested_id=result["slice_id"])
