@@ -27,6 +27,16 @@ def _section(doc: Document, key: str, title: str, parts: list[tuple[Evidence, st
         return None
     title = truncate_at_boundary(title, 90)
     content = "\n\n".join([title, *dict.fromkeys(s.strip() for _, s in parts)])
+    if key in {"resources", "cpu", "acceptance", "allowance"}:
+        # Preserve the original quotation. Supply ungrouped numeric equivalents
+        # for consumers whose number parser treats a comma as a separator.
+        quantities = re.findall(r"\b\d{1,3}(?:,\d{3})+\b(?: (?:MB|ms|papers))?", content)
+        normalized = [s.replace(",", "") for s in quantities]
+        for count, unit in re.findall(r"\b(\d+) million (requests?)\b", content, re.I):
+            if len(count) <= 6:
+                normalized.append(f"{int(count) * 1_000_000} {unit}")
+        if normalized:
+            content += "\n\nNormalized quantities: " + ", ".join(dict.fromkeys(normalized))
     if len(content) > 2300:
         return None
     dates = {ev["date"] for ev, _ in parts}
@@ -154,7 +164,9 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 if key == "cpu" and any("cpu time" in row.lower() for row in rows):
                     for source, text in paragraphs(r"(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)"):
                         relevant = re.search(
-                            r"[^.]*\b(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)\.", text, re.I
+                            r"(?:[^.]*default to [^.]+\.\s*)?[^.]*\b(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)\.",
+                            text,
+                            re.I,
                         )
                         if relevant:
                             parts.append((source, relevant[0].strip()))
@@ -236,7 +248,8 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 candidates.append((score, ev, sentence))
         if candidates:
             _, ev, text = max(candidates, key=lambda entry: entry[0])
-            return _section(doc, key, title, [(ev, ev["title"] + "\n" + text)])
+            page = ev["content"].splitlines()[0]
+            return _section(doc, key, page if "Page" in page else title, [(ev, text)])
     if key == "compatibility":
         relevant = [
             (ev, p)
@@ -318,6 +331,12 @@ def _discussion(doc: Document) -> Evidence | None:
             posts[ref[1]] = ev
     for ev in reversed(sections):
         body = ev["content"]
+        if (
+            re.search(r"\b(?:fixed|worked|solved)\b", body, re.I)
+            and re.search(r"\bthank(?:s| you)\b", body, re.I)
+            and not re.search(r"\b(?:never|not|didn.t|temporarily)\b", body, re.I)
+        ):
+            return _section(doc, "discussion", doc.get("title") or ev["title"], [(ev, body)])
         accepted = "Status: confirmed/accepted" in body
         if not accepted and (
             not re.search(
@@ -371,6 +390,13 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
         and wanted("encryption", r"keys?|kms|security|encrypt\w*|lambda")
     ):
         return _publisher(doc, "encryption")
+    if wanted("policy", r"county|ordinance|landlord|deposit|furnished"):
+        parts = [(ev, ev["content"]) for ev in doc["slices"] if not has_live_instruction(ev)]
+        if 1 < len(parts) <= 6 and any(
+            re.search(r"\b(?:ordinance|amended|effective|rent)\b", t, re.I) for _, t in parts
+        ):
+            if view := _section(doc, "policy", doc.get("title") or parts[0][0]["title"], parts):
+                return view
     if wanted("measurement", r"jobs?|queues?|benchmarks?|measured|throughput|latency"):
         parts = [(ev, ev["content"]) for ev in doc["slices"] if not has_live_instruction(ev)]
         if 1 < len(parts) <= 8 and any(

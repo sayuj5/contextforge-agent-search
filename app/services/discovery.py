@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
+from lxml import etree
 
 from app.models.document import Candidate, EngineError
 from app.security import validate_url_async
@@ -194,7 +195,11 @@ def _entity_title(query: str) -> str:
     )
     if match:
         return re.sub(r"^(?:(?:The|Who|When|Which|What|Give|In|For) )+", "", match[0])
-    return ""
+    # A landmark can be described with modifiers between its name and type.
+    descriptive = re.search(
+        r"\b([A-Z][\w-]+) (?:[a-z-]+ ){1,3}(pyramid|tower|bridge|telescope|observatory)\b", query
+    )
+    return f"{descriptive[1]} {descriptive[2].title()}" if descriptive else ""
 
 
 def _regional_subject(query: str) -> str:
@@ -320,25 +325,31 @@ def _leader_reference(query: str, results: list[Candidate]) -> str | None:
 
 def _biography_link(html: str, source: str, design: bool) -> Candidate | None:
     """Resolve an explicitly attributed name, retaining source disambiguators."""
-    soup = BeautifulSoup(html, "lxml")
+    tree = etree.HTML(html, parser=etree.HTMLParser(no_network=True, recover=True))
+    if tree is None:
+        return None
+
+    def plain(tag):
+        return " ".join(" ".join(tag.itertext()).split())
+
     cue = r"designed by|original designer|architect" if design else r"named (?:for|after|in honou?r of)"
     field = r"architects?|designer|designed by" if design else r"named (?:for|after)|namesake"
-    for node in [*soup.select("table.infobox tr"), *soup.select("p")[:100]]:
-        text = node.get_text(" ", strip=True)
-        if node.name == "tr":
+    for node in tree.xpath("//table[contains(@class, 'infobox')]//tr") + tree.xpath("(//p)[position()<=100]"):
+        text = plain(node)
+        if node.tag == "tr":
             head = node.find("th")
-            if not head or not re.fullmatch(field, head.get_text(" ", strip=True), re.I):
+            if head is None or not re.fullmatch(field, plain(head), re.I):
                 continue
             tail = text
         elif match := re.search(rf"\b(?:{cue})\b", text, re.I):
             tail = text[match.end() : match.end() + 140].split(",")[0]
         else:
             continue
-        for anchor in node.select("a[href]"):
-            name = anchor.get_text(" ", strip=True)
+        for anchor in node.xpath(".//a[@href]"):
+            name = plain(anchor)
             if name not in tail or not re.fullmatch(r"[A-Z][\w.'’-]*(?: [\w.'’-]+){1,5}", name):
                 continue
-            target = urlparse(urljoin(source, anchor["href"]))
+            target = urlparse(urljoin(source, anchor.get("href")))
             if (target.scheme, target.netloc) != ("https", "en.wikipedia.org"):
                 continue
             slug = unquote(target.path.removeprefix("/wiki/")).replace("_", " ")
@@ -361,7 +372,7 @@ async def _with_biography(items: list[Candidate], query: str, end: float) -> lis
     design = bool(re.search(r"\b(?:design\w*|architect)\b", query, re.I))
     if not design and not re.search(r"\b(?:named|namesake|gave (?:his|her|their) name)\b", query, re.I):
         return items
-    deadline = min(end - 0.6, time.monotonic() + 4.5)
+    deadline = min(end - 0.3, time.monotonic() + 7.5)
     if deadline <= time.monotonic():
         return items
     try:
@@ -397,7 +408,9 @@ async def public_discover(
         return []
     try:
         async with asyncio.timeout(
-            max(0.1, timeout - 0.5) if catalogs._FINANCIAL.search(query) else min(9.0, timeout * 0.75)
+            max(0.1, timeout - 0.5)
+            if catalogs._FINANCIAL.search(query) or re.search(r"\bnobel\b", query, re.I)
+            else min(9.0, timeout * 0.75)
         ):
             primary = await catalogs.lookup(query, end, role=role)
         if primary:
@@ -410,19 +423,31 @@ async def public_discover(
         return []
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
     async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
+        entity = _entity_title(query)
+        if entity:
+            try:
+                exact = await _titles(client, entity, min(3.5, remaining))
+                if len(exact) == 1:
+                    return await _with_biography(exact, query, end)
+            except (EngineError, httpx.HTTPError, ValueError, KeyError, TypeError):
+                logger.debug("Direct title lookup unavailable")
         calls = [
             _titles(client, query, remaining),
             _search_wikipedia(client, query, remaining),
             _search_duckduckgo(client, effective_query, min(3, remaining)),
         ]
-        focus = _regional_subject(query) or _topic(query)
+        region = _regional_subject(query)
+        focus = region or entity or _topic(query)
+        if region:
+            calls.append(_search_wikipedia(client, '"' + region + '"', remaining))
         if focus == query:
             focus = _focus(query)
         if focus and focus != query.lower():
             calls.append(_search_wikipedia(client, focus, remaining))
         tasks = [asyncio.create_task(c) for c in calls]
         try:
-            await asyncio.wait(tasks, timeout=max(0.1, remaining - 1.6))
+            reserve = 6 if region or entity else 1.6
+            await asyncio.wait(tasks, timeout=max(0.1, end - time.monotonic() - reserve))
         finally:
             for task in tasks:
                 if not task.done():

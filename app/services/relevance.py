@@ -167,6 +167,11 @@ def refine_score(
             score += 20
         if re.search(r"\| [^|\n]{0,32}memory[^|\n]{0,30}\|", body) and re.search(r"\d\s*(?:mb|gib)\b", body):
             score += 35
+    if re.search(r"\b(?:fix|worked|answer|replies|thread)\b", q):
+        if re.search(r"\b(?:marked (?:as )?accepted|old answer|unmarked|no longer accepted)\b", body):
+            score *= 0.05
+        if re.search(r"\b(?:fixed|worked|solved)\b", body) and re.search(r"\bthanks?\b", body):
+            score += 60
     if "status: confirmed/accepted" in body:
         score += 35
     if "reply to:" in body and re.search(r"\b(?:worked|solved|fixed|resolved|confirmed)\b", body):

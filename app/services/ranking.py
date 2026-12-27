@@ -309,6 +309,11 @@ async def rank(
                 notice_score -= 1.1
             elif re.search(r"\b(?:amend\w*|suspend\w*|suspension|supersed\w*)\b", haystack_lower):
                 notice_score += 0.32
+        if re.search(r"\b(?:county|ordinance|deposit)\b", query, re.I):
+            if re.search(r"\b(?:ordinance|amended|supersedes|amendment|emergency order|resumes?)\b",haystack_lower):
+                notice_score += 0.42
+            if re.search(r"\b(?:proposal|proposed|draft|not yet in force)\b",haystack_lower):
+                notice_score -= 0.65
         if primary_notice:
             if re.search(r"\b(?:official|recall notice|bulletin|affected lots?|safety notice|manufacturer)\b", haystack_lower):
                 notice_score += 0.45

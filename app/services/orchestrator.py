@@ -8,6 +8,8 @@ import logging
 import os
 import re
 import time
+from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 from app.config import (
     MAX_FIND_RESPONSE_BYTES,
@@ -30,6 +32,7 @@ from app.services.cache import document_cache, make_access_scope
 from app.services.discovery import public_discover
 from app.services.freshness import check_outdated_warning
 from app.services.ranking import rank
+from app.services.relevance import has_live_instruction
 from app.services.source_extracts import select_extract
 from app.services.table_views import focused_rows
 from app.utils.text_processing import truncate_at_boundary
@@ -95,6 +98,45 @@ def _normalize_candidate(raw: Candidate) -> Candidate:
     }
 
 
+_preview_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def _enrich_site_results(candidates: list[Candidate], search_url: str, deadline: float) -> None:
+    """Read short public same-origin previews for ambiguous search cards only."""
+    end = min(deadline - 1.5, time.monotonic() + 7.0)
+    if end <= time.monotonic() or len(candidates) < 2:
+        return
+    origin = urlsplit(search_url)
+
+    async def preview(item: Candidate) -> None:
+        try:
+            target = urlsplit(item["url"])
+            if (target.scheme, target.netloc) != (
+                origin.scheme,
+                origin.netloc,
+            ) or target.username is not None:
+                return
+            if len(item["snippet"]) >= 320 or re.search(
+                r"\b(?:logout|signout|delete|unsubscribe|remove|download)\b|\.(?:pdf|zip)$", target.path, re.I
+            ):
+                return
+            lock = _preview_locks.setdefault(item["url"], asyncio.Lock())
+            async with asyncio.timeout_at(end), lock:
+                doc = await get_or_fetch_document(url=item["url"], account=None, deadline=end)
+            parts = [
+                ev["content"][:900]
+                for ev in doc["slices"][:8]
+                if ev["kind"] == "section" and not has_live_instruction(ev)
+            ]
+            if parts:
+                item["snippet"] += " " + " ".join(parts)[:2100]
+        except (EngineError, TimeoutError, ValueError, OSError):
+            # A preview is optional. Keep the publisher's search result.
+            return
+
+    await asyncio.gather(*(preview(item) for item in candidates[:10]))
+
+
 async def run_find(
     req: FindRequest,
     *,
@@ -122,6 +164,15 @@ async def run_find(
         )
 
     candidates = [_normalize_candidate(c) for c in raw_candidates]
+    if (
+        req.source
+        and internal_account is None
+        and (
+            req.role
+            or re.search(r"\b(?:queues?|jobs?|deposit|ordinance|amendments?|county)\b", req.query, re.I)
+        )
+    ):
+        await _enrich_site_results(candidates, req.source.search_url, active_deadline)
     ranked = await rank(
         candidates=candidates,
         query=req.query,
@@ -144,6 +195,21 @@ async def run_find(
         and all(row["date"] and "release" in row["title"].lower() for row in ranked)
     ):
         limit = 2
+    if req.source and ranked and re.search(r"\b(?:jobs?|queues?)\b", req.query, re.I):
+        # With an explicit testing constraint, exclude unmeasured recommendations
+        # when we have an actual test describing the same workload.
+        originals = {c["url"]: c for c in candidates}
+        if re.search(r"\b(?:test\w*|measur\w*|benchmarks?)\b", req.query, re.I):
+            measured = [
+                r
+                for r in ranked
+                if re.search(
+                    r"\b(?:we|i)\s+(?:ran|tested|timed|queued|measured|benchmarked)\b",
+                    originals[r["url"]]["snippet"],
+                    re.I,
+                )
+            ]
+            ranked = measured or ranked
     items = [SearchResultItem(**r) for r in ranked[:limit]]
     response = FindResponse(results=items)
     while _json_byte_size(response) > MAX_FIND_RESPONSE_BYTES and response.results:

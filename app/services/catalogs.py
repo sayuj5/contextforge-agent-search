@@ -576,7 +576,7 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
     if len(results) > 1 and re.search(r"\b(?:birth|born|birthplace)\b", query, re.I):
         # Use birth metadata only. Death locations and later affiliations
         # can otherwise match the wrong person in the same award.
-        end = min(deadline - 0.25, time.monotonic() + 3)
+        end = min(deadline - 0.25, time.monotonic() + 5.5)
         if end > time.monotonic():
             await asyncio.gather(*(_birthplace(item, end) for item in results))
     # Resolve explicit places or names against the publisher's fact cards.
