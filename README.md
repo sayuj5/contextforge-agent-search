@@ -19,6 +19,18 @@ ContextForge provides AI agents with a three-stage retrieval interface over live
 - **`POST /inspect`**: Fetch a page, isolate untrusted prompt-injection instructions, and expose a navigable outline of `section`, `table`, and `chart` slices with token estimates.
 - **`POST /open`**: Retrieve the exact content of a previously identified `slice_id` independently of any search query.
 
+### Evidence Intelligence Lab
+
+The integrated frontend also includes an **Evidence Intelligence Lab**, extending ContextForge beyond basic retrieval with tools for inspecting and evaluating evidence:
+
+- **Context-Budget Optimizer:** Evaluates evidence against context-budget constraints.
+- **Source-Failure Simulator:** Simulates source failures to examine retrieval resilience.
+- **Evidence Dependency Graph:** Visualizes relationships and dependencies between evidence items.
+- **Evidence History:** Stores historical evidence snapshots locally using IndexedDB.
+- **Provenance & Integrity:** Supports evidence traceability and integrity analysis.
+
+Together, these capabilities help users understand not only what information an agent retrieves, but also its context cost, reliability, dependencies, and provenance.
+
 ## 2. The Problem It Solves
 
 Conventional search engines return unstructured link lists optimized for human clicks and SEO farms, while naive web scrapers dump raw HTML into an agent's context window—wasting tokens, breaking on login walls, leaking credentials, and exposing agents to indirect prompt injection. ContextForge solves this with predictable JSON contracts, bounded response sizes, stable slice addressing, SSRF/redirect protection, and multi-signal agent-centric ranking.
