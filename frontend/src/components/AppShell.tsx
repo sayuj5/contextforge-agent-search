@@ -1,11 +1,16 @@
-import { HelpCircle, X } from "lucide-react";
+import { FlaskConical, HelpCircle, Search, X } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { HealthIndicator, type HealthStatus } from "./HealthIndicator";
+
+export type AppView = "search" | "lab";
 
 interface AppShellProps {
   healthStatus: HealthStatus;
   healthContract?: string;
   onRetryHealth?: () => void;
+  activeView?: AppView;
+  onViewChange?: (view: AppView) => void;
+  labSliceCount?: number;
   children: ReactNode;
 }
 
@@ -13,6 +18,9 @@ export function AppShell({
   healthStatus,
   healthContract,
   onRetryHealth,
+  activeView = "search",
+  onViewChange,
+  labSliceCount = 0,
   children,
 }: AppShellProps) {
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
@@ -59,6 +67,31 @@ export function AppShell({
           </div>
 
           <nav className="header-actions" aria-label="Primary navigation">
+            {onViewChange ? (
+              <div className="nav-switcher" role="tablist" aria-label="Application views">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeView === "search"}
+                  className={`btn btn-sm${activeView === "search" ? " btn-primary" : " btn-ghost"}`}
+                  onClick={() => onViewChange("search")}
+                >
+                  <Search size={14} aria-hidden="true" />
+                  Search Workspace
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeView === "lab"}
+                  className={`btn btn-sm${activeView === "lab" ? " btn-primary" : " btn-ghost"}`}
+                  onClick={() => onViewChange("lab")}
+                >
+                  <FlaskConical size={14} aria-hidden="true" />
+                  Evidence Lab
+                  {labSliceCount > 0 ? <span className="badge">{labSliceCount}</span> : null}
+                </button>
+              </div>
+            ) : null}
             <HealthIndicator
               status={healthStatus}
               contract={healthContract}

@@ -25,7 +25,21 @@ interface RecentSearch {
   role: string;
 }
 
-export function SearchWorkspace() {
+interface SearchWorkspaceProps {
+  onSearchCaptured?: (query: string, results: SearchResultItem[]) => void;
+  onSourceInspected?: (
+    result: SearchResultItem,
+    outline: OutlineItem[],
+    warnings: WarningOut[],
+  ) => void;
+  onSliceOpened?: (url: string, slice: OpenResponse) => void;
+}
+
+export function SearchWorkspace({
+  onSearchCaptured,
+  onSourceInspected,
+  onSliceOpened,
+}: SearchWorkspaceProps = {}) {
   const [query, setQuery] = useState("");
   const [role, setRole] = useState("");
   const [maxAgeDays, setMaxAgeDays] = useState("");
@@ -121,6 +135,7 @@ export function SearchWorkspace() {
         return;
       }
       setResults(resp.results);
+      onSearchCaptured?.(trimmed, resp.results);
     } catch (err) {
       if (reqId !== searchReqIdRef.current) {
         return;
@@ -179,6 +194,7 @@ export function SearchWorkspace() {
       }
       setOutline(resp.outline);
       setInspectWarnings(resp.warnings);
+      onSourceInspected?.(result, resp.outline, resp.warnings);
     } catch (err) {
       if (reqId !== inspectReqIdRef.current) {
         return;
@@ -226,6 +242,7 @@ export function SearchWorkspace() {
         return;
       }
       setOpenedSlice(resp);
+      onSliceOpened?.(selectedResult.url, resp);
     } catch (err) {
       if (reqId !== openReqIdRef.current) {
         return;

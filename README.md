@@ -162,6 +162,20 @@ npm run dev
 - **Environment variable:** `VITE_API_BASE_URL` (defaults to `/api` when omitted).
 - **Production build:** `npm run build` (outputs to `frontend/dist/`).
 
+### ContextForge Evidence Intelligence Lab
+
+The **Evidence Lab** tab extends the frontend workspace using only the existing `GET /health`, `POST /find`, `POST /inspect`, and `POST /open` APIs (zero backend changes):
+
+1. **Context Budget Optimizer:** Configures an estimated token budget via slider or numeric input, evaluates requirement coverage, preserves structural signals (table headers, units/currency, dates/periods, caveats), and computes **Find minimum sufficient context** deterministically.
+2. **Source Failure Simulator:** Disables one or more retrieved sources in a frontend-only simulation, recalculates requirement coverage, highlights newly unsupported requirements, and renders a deterministic **Evidence Dependency Map** (`Research Question → Requirements → Evidence Slices → Sources`).
+3. **Evidence History:** Saves opened evidence slices locally in browser **IndexedDB** (`contextforge_evidence_lab`) without storing credentials, and provides deterministic line-by-line snapshot comparison.
+
+**Known Lab Limitations:**
+- Token estimates may be approximate (uses backend `outline[].tokens` or a deterministic `1.3×` word heuristic when unavailable).
+- Requirement matching uses deterministic term/unit/period heuristics and labels uncertain matches as `"Potential match — needs verification"`.
+- Source failure is a frontend-only simulation; multiple source domains do not establish independent corroboration.
+- Snapshot comparison compares captured content; snapshot `capturedAt` is distinct from source publication `date`.
+
 ## 10. Testing
 
 ### Backend
