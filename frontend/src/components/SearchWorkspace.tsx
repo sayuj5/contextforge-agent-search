@@ -1,5 +1,5 @@
-import { ChevronDown, ChevronUp, History, Search, X } from "lucide-react";
-import { useRef, useState, type FormEvent } from "react";
+import { FlaskConical, Plus, ChevronDown, ChevronUp, History, Search, X } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ApiClientError,
   findSources,
@@ -20,9 +20,14 @@ import { InspectionPanel } from "./evidence/InspectionPanel";
 import { ResultList } from "./evidence/ResultList";
 import { SliceViewer } from "./evidence/SliceViewer";
 
+import { EvidenceLab } from "./lab/EvidenceLab";
+import { MAX_PASSAGES, type Passage } from "./lab/optimizer";
+
 interface RecentSearch {
   query: string;
   role: string;
+  maxAgeDays: string;
+  searchUrl: string;
 }
 
 interface SearchWorkspaceProps {
@@ -48,6 +53,7 @@ export function SearchWorkspace({
   const [recentSearches, setRecentSearches] = useState<RecentSearch[]>([]);
   const [mobileTab, setMobileTab] = useState<"results" | "inspect">("results");
 
+  const [submittedQuery, setSubmittedQuery] = useState("");
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
@@ -65,6 +71,26 @@ export function SearchWorkspace({
   const [openError, setOpenError] = useState<string | null>(null);
   const [openedSlice, setOpenedSlice] = useState<OpenResponse | null>(null);
 
+  const [showLab, setShowLab] = useState(false);
+  const [passages, setPassages] = useState<Passage[]>([]);
+  const pinned = passages.some(p => p.slice_id === openedSlice?.slice_id && p.url === selectedResult?.url);
+
+  function switchView(lab: boolean) {
+    setShowLab(lab);
+    document.documentElement.scrollTop = 0;
+  }
+
+  function pinPassage() {
+    if (!openedSlice?.content || !selectedResult || !selectedOutlineItem || pinned) return;
+    const passage = {
+      ...openedSlice,
+      url: selectedResult.url,
+      title: selectedOutlineItem.title,
+      tokens: selectedOutlineItem.tokens,
+    };
+    setPassages(current => [...current, passage]);
+  }
+
   const searchAbortRef = useRef<AbortController | null>(null);
   const inspectAbortRef = useRef<AbortController | null>(null);
   const openAbortRef = useRef<AbortController | null>(null);
@@ -73,7 +99,34 @@ export function SearchWorkspace({
   const inspectReqIdRef = useRef(0);
   const openReqIdRef = useRef(0);
 
-  async function executeSearch(nextQuery: string, nextRole: string) {
+  useEffect(() => () => {
+    searchAbortRef.current?.abort();
+    inspectAbortRef.current?.abort();
+    openAbortRef.current?.abort();
+  }, []);
+
+  function clearSlice() {
+    // Ignore responses that settle after cancellation, even on a cached request.
+    openAbortRef.current?.abort();
+    openReqIdRef.current++;
+    setIsOpeningSlice(false);
+    setSelectedSliceId(null);
+    setSelectedOutlineItem(null);
+    setOpenedSlice(null);
+    setOpenError(null);
+  }
+
+  function replay(item: RecentSearch) {
+    setQuery(item.query);
+    setRole(item.role);
+    setMaxAgeDays(item.maxAgeDays);
+    setSearchUrl(item.searchUrl);
+    void executeSearch(item);
+  }
+
+  async function executeSearch({
+    query: nextQuery, role: nextRole, maxAgeDays, searchUrl,
+  }: RecentSearch) {
     const trimmed = nextQuery.trim();
     if (!trimmed) {
       setSearchError("Please enter a search query.");
@@ -83,7 +136,7 @@ export function SearchWorkspace({
     let parsedMaxAge: number | null = null;
     if (maxAgeDays.trim()) {
       const n = Number(maxAgeDays.trim());
-      if (!Number.isInteger(n) || n <= 0) {
+      if (!Number.isSafeInteger(n) || n <= 0) {
         setSearchError("Max age (days) must be a positive whole number.");
         setAdvancedOpen(true);
         return;
@@ -91,9 +144,26 @@ export function SearchWorkspace({
       parsedMaxAge = n;
     }
 
+    if (searchUrl.trim()) {
+      try {
+        const url = new URL(searchUrl);
+        if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+          throw new Error();
+        }
+      } catch {
+        setAdvancedOpen(true);
+        setSearchError("Enter an HTTP or HTTPS search URL without embedded credentials.");
+        return;
+      }
+    }
+
     searchAbortRef.current?.abort();
     inspectAbortRef.current?.abort();
-    openAbortRef.current?.abort();
+    inspectReqIdRef.current++;
+    setIsInspecting(false);
+    clearSlice();
+    setSubmittedQuery(trimmed);
+    setResults([]);
 
     const controller = new AbortController();
     searchAbortRef.current = controller;
@@ -107,17 +177,13 @@ export function SearchWorkspace({
     setOutline([]);
     setInspectWarnings([]);
     setInspectError(null);
-    setSelectedSliceId(null);
-    setSelectedOutlineItem(null);
-    setOpenedSlice(null);
-    setOpenError(null);
 
     const normalizedRole = nextRole.trim();
     setRecentSearches((prev) => {
       const filtered = prev.filter(
         (item) => !(item.query === trimmed && item.role === normalizedRole),
       );
-      return [{ query: trimmed, role: normalizedRole }, ...filtered].slice(0, 5);
+      return [{ query: trimmed, role: normalizedRole, maxAgeDays, searchUrl }, ...filtered].slice(0, 5);
     });
 
     try {
@@ -158,12 +224,12 @@ export function SearchWorkspace({
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    void executeSearch(query, role);
+    void executeSearch({ query, role, maxAgeDays, searchUrl });
   }
 
   async function handleSelectResult(result: SearchResultItem) {
     inspectAbortRef.current?.abort();
-    openAbortRef.current?.abort();
+    clearSlice();
 
     const controller = new AbortController();
     inspectAbortRef.current = controller;
@@ -175,17 +241,13 @@ export function SearchWorkspace({
     setInspectError(null);
     setOutline([]);
     setInspectWarnings([]);
-    setSelectedSliceId(null);
-    setSelectedOutlineItem(null);
-    setOpenedSlice(null);
-    setOpenError(null);
 
     try {
       const resp = await inspectSource(
         {
           contract: CONTRACT_VERSION,
           url: result.url,
-          query: query.trim(),
+          query: submittedQuery,
         },
         controller.signal,
       );
@@ -241,6 +303,9 @@ export function SearchWorkspace({
       if (reqId !== openReqIdRef.current) {
         return;
       }
+      if (resp.slice_id !== item.slice_id || resp.kind !== item.kind) {
+        throw new ApiClientError("The source changed. Inspect it again to refresh the outline.", "http");
+      }
       setOpenedSlice(resp);
       onSliceOpened?.(selectedResult.url, resp);
     } catch (err) {
@@ -265,6 +330,19 @@ export function SearchWorkspace({
 
   return (
     <div>
+      <nav className="lab-nav" aria-label="Workspace">
+        <button type="button" aria-pressed={!showLab} onClick={() => switchView(false)}>
+          <Search size={15} /> Search
+        </button>
+        <button type="button" aria-pressed={showLab} onClick={() => switchView(true)}>
+          <FlaskConical size={16} /> Evidence Lab <span>{passages.length}</span>
+        </button>
+      </nav>
+      <div hidden={!showLab}>
+        <EvidenceLab items={passages} onRemove={item => setPassages(list => list.filter(p => p !== item))}
+          onSearch={() => switchView(false)} />
+      </div>
+      <div hidden={showLab}>
       <section className="search-panel" aria-label="Search workspace">
         <form onSubmit={handleSubmit} noValidate>
           <div className="search-form-row">
@@ -274,10 +352,12 @@ export function SearchWorkspace({
                 Search query
               </label>
               <input
+                autoComplete="off"
                 id="search-query"
+                maxLength={1000}
                 type="text"
                 className="input-control search-input"
-                placeholder="Search web sources for agent context (e.g., FastAPI documentation)..."
+                placeholder="Search documentation, reports, or public sources…"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
@@ -301,9 +381,7 @@ export function SearchWorkspace({
           <div className="search-toolbar">
             <ExampleQueries
               onSelect={(ex) => {
-                setQuery(ex.query);
-                setRole(ex.role);
-                void executeSearch(ex.query, ex.role);
+                replay({ ...ex, maxAgeDays: "", searchUrl: "" });
               }}
             />
             <button
@@ -358,6 +436,7 @@ export function SearchWorkspace({
               </label>
               <input
                 id="source-url-input"
+                maxLength={2048}
                 type="url"
                 className="input-control"
                 placeholder="https://example.org/search"
@@ -380,9 +459,7 @@ export function SearchWorkspace({
                 type="button"
                 className="chip"
                 onClick={() => {
-                  setQuery(item.query);
-                  setRole(item.role);
-                  void executeSearch(item.query, item.role);
+                  replay(item);
                 }}
               >
                 {item.query}
@@ -404,7 +481,7 @@ export function SearchWorkspace({
       {searchError ? (
         <ErrorMessage
           message={searchError}
-          onRetry={query.trim() ? () => void executeSearch(query, role) : undefined}
+          onRetry={query.trim() ? () => void executeSearch({ query, role, maxAgeDays, searchUrl }) : undefined}
         />
       ) : null}
 
@@ -437,25 +514,26 @@ export function SearchWorkspace({
           <h2 className="panel-heading">
             <span>Retrieved Sources</span>
             {hasSearched && !isSearching ? (
-              <span className="badge">{results.length} results</span>
+              <span className="badge">{results.length} {results.length === 1 ? "result" : "results"}</span>
             ) : null}
           </h2>
 
+          {hasSearched && !isSearching && !searchError && <p className="submitted-query">{submittedQuery}</p>}
           {isSearching ? (
             <LoadingState label="Discovering and ranking sources..." lines={4} />
           ) : !hasSearched ? (
             <div className="empty-guide">
-              <h3>Start a context retrieval query</h3>
+              <h3>Find your first source</h3>
               <p>
-                Enter a technical, security, or research query above—or click an example chip—to
-                discover and rank sources via <code>POST /find</code>.
+                Enter a question or try an example. Open advanced options to set an agent role,
+                a date limit, or a specific search site.
               </p>
               <ul>
                 <li>Results are scored by BM25 relevance, authority, role fit, and freshness.</li>
-                <li>Select any result to inspect its structure without loading the whole page.</li>
+                <li>Inspect a source to see its sections, tables, and token counts.</li>
               </ul>
             </div>
-          ) : results.length === 0 ? (
+          ) : searchError && !results.length ? null : results.length === 0 ? (
             <div className="empty-guide">
               <h3>No matching sources found</h3>
               <p>
@@ -494,7 +572,19 @@ export function SearchWorkspace({
             }
           />
 
-          <SliceViewer
+          {openedSlice?.content && !isOpeningSlice && !openError && (
+            <div className="lab-pin">
+              <button type="button" className="btn btn-sm btn-primary"
+                disabled={!pinned && passages.length >= MAX_PASSAGES}
+                onClick={pinned ? () => switchView(true) : pinPassage}>
+                {pinned ? <FlaskConical size={14} /> : <Plus size={14} />}
+                {pinned ? "View in Lab" : passages.length >= MAX_PASSAGES ? "Lab full" : "Add to Lab"}
+              </button>
+              <span role="status">{pinned ? "Added · " : ""}{passages.length} of {MAX_PASSAGES} passages</span>
+            </div>
+          )}
+          {outline.length > 0 && <SliceViewer
+            key={selectedSliceId}
             slice={openedSlice}
             sliceTitle={selectedOutlineItem?.title}
             sourceUrl={selectedResult?.url}
@@ -505,8 +595,9 @@ export function SearchWorkspace({
                 ? () => void handleSelectSlice(selectedOutlineItem)
                 : undefined
             }
-          />
+          />}
         </section>
+      </div>
       </div>
     </div>
   );

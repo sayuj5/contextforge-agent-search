@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiClientError, findSources } from "../api/client";
 import { App } from "../App";
+import { EvidenceContent } from "../components/evidence/EvidenceContent";
 import { CONTRACT_VERSION } from "../types/api";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -13,6 +14,45 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("ContextForge Frontend", () => {
+  it("blocks searches against a different API version", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse({ status: "ok", contract: "other/2" }));
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("API version mismatch");
+    expect(screen.queryByRole("button", { name: /Find Context/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps the original evidence alongside formatted tables", async () => {
+    const user = userEvent.setup();
+    const content = "Measurements\n\n| Size | Count |\n| --- | --- |\n| Small | 5 |\n\nSource note.";
+    render(<EvidenceContent content={content} />);
+    expect(screen.getByRole("columnheader", { name: "Count" })).toBeVisible();
+    expect(screen.getByRole("cell", { name: "5" })).toBeVisible();
+    expect(screen.getByText("Source note.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Raw text" }));
+    expect(document.querySelector("pre")?.textContent).toBe(content);
+  });
+
+  it("runs public examples without leaking previous site filters and restores them from history", async () => {
+    const calls: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/health")) return jsonResponse({ status: "ok", contract: CONTRACT_VERSION });
+      calls.push(JSON.parse(String(init?.body)));
+      return jsonResponse({ results: [] });
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByText(/Backend online/i);
+    await user.click(screen.getByRole("button", { name: /Advanced options/i }));
+    await user.type(screen.getByLabelText(/^Search query$/i), "library catalog");
+    await user.type(screen.getByLabelText(/Max Age/i), "14");
+    await user.type(screen.getByLabelText(/Supplied Search URL/i), "https://example.org/search");
+    await user.click(screen.getByRole("button", { name: /Find Context/i }));
+    await user.click(screen.getByRole("button", { name: /Workers limits/i }));
+    expect(calls[1]).toMatchObject({ role: "engineering", source: null, freshness: null });
+    await user.click(screen.getByRole("button", { name: /library catalog/i }));
+    expect(calls[2]).toEqual(calls[0]);
+  });
+
   it("renders initial shell and displays online status on /health success", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       jsonResponse({ status: "ok", contract: CONTRACT_VERSION }),
@@ -90,6 +130,9 @@ describe("ContextForge Frontend", () => {
         return findPromise;
       }
       if (url.endsWith("/inspect")) {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          contract: CONTRACT_VERSION, query: "Cedar ferry weekend", url: "https://example.org/cedar",
+        });
         return Promise.resolve(
           jsonResponse({
             outline: [
@@ -118,7 +161,7 @@ describe("ContextForge Frontend", () => {
     await screen.findByText(/Backend online/i);
 
     await user.click(screen.getByRole("button", { name: /Advanced options/i }));
-    await user.type(screen.getByLabelText(/Search query/i), "Cedar ferry weekend");
+    await user.type(screen.getByLabelText(/^Search query$/i), "Cedar ferry weekend");
     await user.type(screen.getByLabelText(/Agent Role/i), "traveler");
     await user.type(screen.getByLabelText(/Max Age in Days/i), "30");
     await user.type(screen.getByLabelText(/Supplied Search URL/i), "https://example.org/catalog");
@@ -144,6 +187,8 @@ describe("ContextForge Frontend", () => {
     expect(screen.getByText(/Trust 91%/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Cedar ferry weekend \(traveler\)/i })).toBeInTheDocument();
 
+    await user.clear(screen.getByLabelText(/^Search query$/i));
+    await user.type(screen.getByLabelText(/^Search query$/i), "Unsubmitted change");
     await user.click(screen.getByRole("button", { name: /Inspect source/i }));
     expect(await screen.findByText("Weekends")).toBeInTheDocument();
     expect(screen.getByText(/Short explanation/i)).toBeInTheDocument();
@@ -180,7 +225,7 @@ describe("ContextForge Frontend", () => {
     render(<App />);
     await screen.findByText(/Backend online/i);
 
-    await user.type(screen.getByLabelText(/Search query/i), "nothing");
+    await user.type(screen.getByLabelText(/^Search query$/i), "nothing");
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
     expect(await screen.findByText(/No matching sources found/i)).toBeInTheDocument();
 
@@ -220,13 +265,13 @@ describe("ContextForge Frontend", () => {
     render(<App />);
     await screen.findByText(/Backend online/i);
 
-    const input = screen.getByLabelText(/Search query/i);
+    const input = screen.getByLabelText(/^Search query$/i);
     await user.type(input, "first query");
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
 
     await user.click(screen.getByRole("button", { name: /Clear search query/i }));
     await user.type(input, "second query");
-    await user.click(screen.getByRole("button", { name: /FastAPI docs/i }));
+    await user.click(screen.getByRole("button", { name: /PEP 8 indentation/i }));
 
     expect(signals[0]?.aborted).toBe(true);
 
@@ -281,7 +326,7 @@ describe("ContextForge Frontend", () => {
     render(<App />);
     await screen.findByText(/Backend online/i);
 
-    await user.type(screen.getByLabelText(/Search query/i), "malformed");
+    await user.type(screen.getByLabelText(/^Search query$/i), "malformed");
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /Malformed \/find response from backend\./i,
@@ -340,7 +385,7 @@ describe("ContextForge Frontend", () => {
     render(<App />);
     await screen.findByText(/Backend online/i);
 
-    await user.type(screen.getByLabelText(/Search query/i), "sample");
+    await user.type(screen.getByLabelText(/^Search query$/i), "sample");
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
     await user.click(await screen.findByRole("button", { name: /Inspect source/i }));
 
@@ -390,7 +435,7 @@ describe("ContextForge Frontend", () => {
     render(<App />);
     await screen.findByText(/Backend online/i);
 
-    await user.type(screen.getByLabelText(/Search query/i), "sample");
+    await user.type(screen.getByLabelText(/^Search query$/i), "sample");
     await user.click(screen.getByRole("button", { name: /Find Context/i }));
     await user.click(await screen.findByRole("button", { name: /Inspect source/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(

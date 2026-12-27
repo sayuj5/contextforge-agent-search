@@ -43,7 +43,7 @@
 
 .brand-title {
   margin: 0;
-  font-size: 1rem;
+  font-size: 1.14rem;
   font-weight: 700;
   letter-spacing: -0.015em;
   line-height: 1.2;
@@ -928,4 +928,107 @@
   .dep-columns {
     grid-template-columns: 1fr;
   }
+}
+
+.evidence-details {
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+
+.evidence-details summary {
+  cursor: pointer;
+  color: var(--accent-primary);
+  font-weight: 600;
+}
+
+.evidence-details svg { vertical-align: middle; }
+.evidence-details code { overflow-wrap: anywhere; }
+.outline-item .badge { white-space: nowrap; }
+@media (max-width: 600px) {
+  .search-form-row > .btn { width: 100%; }
+  .chip-row[aria-label="Recent searches"] {
+    max-height: 4.25rem;
+    overflow-y: auto;
+  }
+}
+
+.options-grid[hidden] { display: none; }
+
+.panel-card, .slice-toolbar > div, .outline-item > span, .alert-body > div, .chip {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.evidence-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.submitted-query {
+  margin: 0 0 0.75rem;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+}
+
+@media (max-width: 920px) {
+  .workspace-grid { grid-template-columns: minmax(0, 1fr); }
+  .app-header { position: static; }
+  .header-actions, .outline-item { flex-wrap: wrap; }
+}
+.evidence-toolbar {
+  margin-block: 0.8rem;
+}
+
+.evidence-toolbar strong {
+  margin-right: auto;
+}
+
+.evidence-body {
+  line-height: 1.65;
+  font-size: 0.95rem;
+  max-height: 30rem;
+  overflow: auto;
+}
+
+.evidence-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  margin-block: 0.65rem;
+}
+
+.table-scroll table {
+  width: 100%;
+  text-align: left;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+}
+
+.table-scroll :is(th, td) {
+  padding: 0.55rem 0.8rem;
+  vertical-align: top;
+  min-width: 7rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.table-scroll th {
+  background: var(--bg-hover);
+  color: var(--accent-text);
+}
+
+.table-scroll tr:last-child td {
+  border-bottom: 0;
+}
+
+.table-scroll tr:nth-child(even) {
+  background: var(--bg-page);
 }

@@ -5,9 +5,11 @@ export interface ExampleQuery {
 }
 
 const EXAMPLES: ExampleQuery[] = [
-  { label: "FastAPI docs (developer)", query: "FastAPI documentation", role: "developer" },
+  { label: "Workers limits", query: "Cloudflare Workers limits", role: "engineering" },
+  { label: "PEP 8 indentation", query: "PEP 8 indentation", role: "developer" },
+  { label: "Lambda pricing", query: "AWS Lambda pricing", role: "finance" },
   { label: "OWASP SSRF (security)", query: "OWASP SSRF prevention", role: "security" },
-  { label: "Python 3.12 release (engineer)", query: "Python 3.12 release notes", role: "engineer" },
+  { label: "Sydney Opera House", query: "Sydney Opera House architect", role: "researcher" },
 ];
 
 interface ExampleQueriesProps {
@@ -23,6 +25,7 @@ export function ExampleQueries({ onSelect }: ExampleQueriesProps) {
           key={ex.label}
           type="button"
           className="chip"
+          title={ex.query + " · " + ex.role}
           onClick={() => onSelect(ex)}
         >
           {ex.label}

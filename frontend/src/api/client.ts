@@ -117,7 +117,7 @@ export async function checkHealth(signal?: AbortSignal): Promise<HealthResponse>
     timeoutMs: 5_000,
     signal,
   });
-  if (!data || typeof data.status !== "string") {
+  if (!data || typeof data.status !== "string" || !data.contract || typeof data.contract !== "string") {
     throw new ApiClientError("Malformed /health response from backend.", "http");
   }
   return data;
@@ -132,11 +132,19 @@ export async function findSources(payload: FindRequest, signal?: AbortSignal): P
   if (
     !data ||
     !Array.isArray(data.results) ||
-    data.results.some((r) => !r || typeof r.url !== "string" || typeof r.title !== "string")
+    data.results.some((r) => !r || typeof r.url !== "string" || !/^https?:\/\//i.test(r.url) ||
+      typeof r.title !== "string" || !Number.isFinite(r.trust) ||
+      r.trust < 0 || r.trust > 1 || typeof r.why !== "string" ||
+      (r.date !== null && typeof r.date !== "string"))
   ) {
     throw new ApiClientError("Malformed /find response from backend.", "http");
   }
   return data;
+}
+
+function validWarnings(items: InspectResponse["warnings"]) {
+  return Array.isArray(items) && items.every((w) =>
+    w && typeof w.code === "string" && typeof w.detail === "string");
 }
 
 export async function inspectSource(
@@ -151,8 +159,9 @@ export async function inspectSource(
   if (
     !data ||
     !Array.isArray(data.outline) ||
-    !Array.isArray(data.warnings) ||
-    data.outline.some((o) => !o || typeof o.slice_id !== "string" || typeof o.title !== "string")
+    !validWarnings(data.warnings) ||
+    data.outline.some((o) => !o || typeof o.slice_id !== "string" || typeof o.title !== "string" ||
+      !["section", "table", "chart"].includes(o.kind) || !Number.isInteger(o.tokens) || o.tokens < 0)
   ) {
     throw new ApiClientError("Malformed /inspect response from backend.", "http");
   }
@@ -172,7 +181,7 @@ export async function openEvidenceSlice(
     !data ||
     typeof data.slice_id !== "string" ||
     typeof data.content !== "string" ||
-    !Array.isArray(data.warnings)
+    !validWarnings(data.warnings) || (data.date !== null && typeof data.date !== "string")
   ) {
     throw new ApiClientError("Malformed /open response from backend.", "http");
   }

@@ -50,7 +50,7 @@ export function ResultList({
                 aria-pressed={isSelected}
               >
                 <FileSearch size={14} aria-hidden="true" />
-                {isSelected ? "Inspected" : "Inspect source"}
+                {isSelected ? (isInspecting ? "Inspecting…" : "Inspect again") : "Inspect source"}
               </button>
               <a
                 href={item.url}

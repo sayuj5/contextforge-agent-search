@@ -17,6 +17,7 @@ from typing import Any, Literal
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from app.models.document import Document, EngineError, Evidence, Page, WarningItem
+from app.services.relevance import refine_score
 from app.services.safety_service import (
     assess_slice_safety,
     extract_hidden_text_directives,
@@ -34,6 +35,7 @@ from app.utils.text_processing import (
     collapse_inline_ws,
     estimate_tokens,
     extract_entities,
+    extract_iso_date,
     extract_query_phrases,
     is_safe_public_text,
     make_slice_id,
@@ -90,7 +92,7 @@ _CHART_HINT_RE = re.compile(
 )
 _TABLE_QUERY_RE = re.compile(
     r"\b(?:table|price|pricing|cost|fee|schedule|departure|timetable|lot|range|limit|"
-    r"quota|compare|comparison|version|spec|matrix|rate|metric|benchmark)\b",
+    r"quota|compare|comparison|version|spec|matrix|rate|metric|benchmark|population|medals?|standings|totals?|balance|revenue|registry)\b",
     re.IGNORECASE,
 )
 _CHART_QUERY_RE = re.compile(
@@ -183,6 +185,9 @@ def _is_post_container(node: Any) -> bool:
 
 def _select_content_root(soup: BeautifulSoup) -> Tag:
     """Prefer <main>, then <article>(s), then role=main, with a sensible fallback."""
+    primary = soup.select_one(".devsite-article-body, article.docs-content, #main-col-body")
+    if primary and primary.find(["p", "table", "h1", "h2"]):
+        return primary
     main_tag = soup.find("main")
     if isinstance(main_tag, Tag):
         if clean_single_line(main_tag.get_text(" ", strip=True)) or main_tag.find(["table", "figure", "pre"]):
@@ -219,6 +224,30 @@ def _extract_doc_title(soup: BeautifulSoup, root: Tag) -> str:
         if t:
             return truncate_at_boundary(t, MAX_TITLE_LEN)
     return ""
+
+
+def _release_dateline(content: str) -> str | None:
+    """Accept dates tied to a versioned release heading or its byline only."""
+    heading, _, body = content.partition("\n")
+    if len(heading) > 150 or not re.search(r"\b\d+\.\d+", heading):
+        return None
+    if not re.search(r"\brelease(?:d| notes)?\b", heading, re.I):
+        return None
+    if published := extract_iso_date(heading):
+        return published
+    # Short author/date lines occur above the first paragraph. Never
+    # promote a date from a compatibility list or an example in the body.
+    for line in body.strip().splitlines()[:3]:
+        if not line.strip():
+            break
+        if len(line) > 125:
+            break
+        if re.match(r"^(?:posted by\b|published\b|on\b|\d|[a-z]{3,9}\s+\d|.+,\s+on behalf of\b)", line, re.I):
+            if published := extract_iso_date(line):
+                return published
+        elif len(line) > 70 or line.endswith("."):
+            break
+    return None
 
 
 def _extract_page_meta_date(soup: BeautifulSoup) -> str | None:
@@ -270,6 +299,14 @@ def _extract_inline_text(node: Tag | NavigableString) -> str:
         name = cur.name or ""
         if name in _DROP_ALWAYS or is_hidden_element(cur):
             return
+        if name == "a" and set(_class_str(cur).split()) & {"page-label","pilcrow","footnotemark","headerlink"}:
+            return
+        if name == "abbr" and cur.find_parent("th") and cur.get("title"):
+            label = cur.get_text(strip=True)
+            expanded = clean_single_line(str(cur["title"]))
+            if label and 0 < len(expanded) < 45 and label != expanded:
+                parts.append(f"{label} ({expanded})")
+                return
         if name == "br":
             parts.append("\n")
             return
@@ -447,6 +484,11 @@ def _table_to_chunks(
         if header_row_count == len(grid):
             header_row_count = max(0, len(grid) - 1)
 
+    # Some published statements use ordinary cells for a row of period labels.
+    if not header_row_count and len(grid) > 1:
+        periods = sum(bool(re.fullmatch(r"(?:FY\s*)?(?:19|20)\d{2}", v.strip(), re.I)) for v, _ in grid[0])
+        if periods >= 2:
+            header_row_count = 1
     header_grid = grid[:header_row_count]
     data_grid = grid[header_row_count:]
     col_count = len(grid[0])
@@ -492,16 +534,18 @@ def _table_to_chunks(
 
     # Split large tables into coherent row groups with repeated headers.
     chunks: list[list[str]] = []
+    # Wide tables need fewer rows to keep repeated context affordable.
+    rows_per_group = 3 if col_count >= 5 and len(formatted_data_rows) > 10 else 6
     current_rows: list[str] = []
-    current_len = len(prefix_text)
+    current_len = 0
     reserve_footer = len(footer_block) + 2 if footer_block else 0
-    row_budget = max(800, MAX_TABLE_SLICE_CHARS - len(prefix_text) - reserve_footer)
+    row_budget = max(320, MAX_TABLE_SLICE_CHARS - len(prefix_text) - reserve_footer)
 
     if not formatted_data_rows:
         chunks.append([])
     else:
         for r_line in formatted_data_rows:
-            if current_rows and current_len + len(r_line) + 1 > row_budget:
+            if current_rows and (len(current_rows) >= rows_per_group or current_len + len(r_line) + 1 > row_budget):
                 chunks.append(current_rows)
                 current_rows = [r_line]
                 current_len = len(r_line)
@@ -523,7 +567,18 @@ def _table_to_chunks(
         if not content:
             continue
         locator = f"{base_locator}_p{idx:02d}" if total > 1 else base_locator
-        title = f"{base_title} (rows {idx}/{total})" if total > 1 else base_title
+        title = base_title
+        if total > 1:
+            # Label the actual rows, even for ranked tables whose first cell is a number.
+            labels = []
+            for line in row_group:
+                cells = [cell.strip() for cell in line.strip("|").split(" | ") if cell.strip()]
+                if cells:
+                    label = cells[0]
+                    if len(cells) > 1 and not any(c.isalpha() for c in label):
+                        label += " " + next((v for v in cells[1:4] if sum(c.isalpha() for c in v) > 1), cells[1])
+                    labels.append(truncate_at_boundary(label, 27))
+            title = f"{truncate_at_boundary(base_title, 55)} ({idx}/{total}) " + ", ".join(labels)
         out.append(
             _DraftSlice(
                 locator=locator,
@@ -700,6 +755,10 @@ def _split_long_text(text: str, target: int = DEFAULT_SLICE_CHARS, hard_max: int
             continue
 
         flush()
+        if "\n" in para:
+            # Preserve column alignment and avoid joining adjacent physical rows.
+            chunks.extend(_split_long_text(para.replace("\n", "\n\n"), target, hard_max))
+            continue
         # Paragraph itself exceeds target: split on sentence boundaries first.
         sentences = re.split(r"(?<=[.!?])\s+", para)
         sent_buf: list[str] = []
@@ -766,18 +825,22 @@ def _extract_post_header(post: Tag) -> tuple[str, str | None]:
     if isinstance(reply_to, str) and reply_to.strip():
         meta_parts.append(f"Reply to: {clean_single_line(reply_to)}")
 
-    post_id = post.get("data-post-id") or post.get("id")
+    post_id = post.get("data-post-id") or post.get("data-comment-id") or post.get("id")
     if isinstance(post_id, str) and post_id.strip():
         meta_parts.append(f"Post: {clean_single_line(post_id)}")
 
     cls = _class_str(post)
-    if any(tok in cls for tok in ("accepted", "confirmed", "solution", "verified")):
+    if (
+        set(cls.split()) & {"accepted", "confirmed", "solution", "verified", "accepted-answer", "is-solution"}
+        or any(str(post.get(a, "")).lower() in ("true", "yes", "1")
+               for a in ("data-accepted", "data-solved", "data-solution"))
+    ):
         meta_parts.append("Status: confirmed/accepted")
 
     dt = _extract_time_attr(post)
     if dt:
         meta_parts.append(f"Date: {dt}")
-    return (" | ".join(meta_parts), dt)
+    return ("\n".join(meta_parts), dt)
 
 
 def _extract_blocks_from_html(
@@ -827,7 +890,20 @@ def _extract_blocks_from_html(
             full_text = body_text
 
         base_title = force_title or _format_heading_title(buf_heading, fallback=doc_title or "Section")
-        chunks = _split_long_text(full_text)
+        # Keep version metadata separate from feature and compatibility prose.
+        dateline = _release_dateline(full_text)
+        if dateline and len(full_text) > 360:
+            lines = full_text.splitlines(keepends=True)
+            boundary = next((i + 1 for i, line in enumerate(lines[:4]) if extract_iso_date(line) == dateline), 0)
+            if boundary:
+                chunks = ["".join(lines[:boundary]).strip(), *_split_long_text("".join(lines[boundary:]))]
+            else:
+                chunks = _split_long_text(full_text)
+        # Keep short normative sections intact across a paragraph boundary.
+        elif re.match(r"^\d+(?:\.\d+)+\.", heading_text) and len(full_text) <= 2150:
+            chunks = [full_text]
+        else:
+            chunks = _split_long_text(full_text)
         total = len(chunks)
         base_loc = next_locator()
         for idx, chunk in enumerate(chunks, start=1):
@@ -1048,7 +1124,26 @@ def _extract_blocks_from_html(
                     flush_section()
             return
 
+        # Keep a definition and its constraints in the same slice. A neighboring
+        # setting can have a different minimum, maximum and error condition.
+        if name == "dl" and len(node.find_all("dt", recursive=False)) > 1:
+            pairs = node.find_all(["dt", "dd"], recursive=False)
+            pairs = [p for p in pairs if p.name == "dt" or p.get_text(strip=True)]
+            if all(p.name == ("dd" if i % 2 else "dt") for i, p in enumerate(pairs)) and len(pairs) % 2 == 0:
+                flush_section()
+                for term, desc in zip(pairs[::2], pairs[1::2], strict=True):
+                    label = _extract_inline_text(term)
+                    text = clean_single_line(" ".join(_extract_inline_text(c) for c in desc.children))
+                    append_text_item(f"{label} {text}".strip())
+                    flush_section(force_title=label or "Definition")
+                return
+
         # Lists preserve bullets, numbering, and definition labels.
+        if name in ("ul", "ol") and (node.find(["h2", "h3", "table", "article"]) or node.find(_is_post_container)):
+            # Some tab controls contain complete articles inside list items.
+            for child in node.children:
+                walk(child, inside_post=inside_post)
+            return
         if name in ("ul", "ol", "dl"):
             list_txt = _format_list(node)
             if list_txt:
@@ -1059,7 +1154,31 @@ def _extract_blocks_from_html(
         if name == "p":
             txt = _extract_inline_text(node)
             if txt:
-                append_text_item(txt, quoted=False, explicit_date=_extract_time_attr(node))
+                if node.find_parent("article", class_="opinion"):
+                    flush_section()
+                    txt = clean_single_line(txt)
+                elif node.find_parent("section", id=re.compile(r"^section-\d")):
+                    txt = clean_single_line(txt)
+                # Don't discard a genuine deadline that happens to be adjacent
+                # to a separate instruction aimed at the reading agent.
+                if assess_slice_safety(content=txt, is_quoted_context=False):
+                    flush_section()
+                    append_text_item(txt, quoted=False, explicit_date=_extract_time_attr(node))
+                    flush_section()
+                else:
+                    append_text_item(txt, quoted=False, explicit_date=_extract_time_attr(node))
+            return
+
+        # Case reporters mark majority, concurring and dissenting opinions.
+        # Avoid attaching page numbers to words across printed page breaks.
+        if name == "article" and "opinion" in _class_str(node).split():
+            flush_section()
+            opinion = str(node.get("data-type") or "court").replace("_", " ").title()
+            heading_stack.append((6, f"{opinion} opinion"))
+            for child in node.children:
+                walk(child, inside_post=True)
+            flush_section()
+            heading_stack.pop()
             return
 
         # Forum post/reply containers stay separated as coherent sections without duplication.
@@ -1097,6 +1216,10 @@ def _extract_blocks_from_html(
             return
 
         # Keep container blocks recursive so nested headings/tables/lists stay separated.
+        if "-" in name and node.find(["h1", "h2", "h3", "p", "table"]):
+            for child in node.children:
+                walk(child, inside_post=inside_post)
+            return
         if name in _BLOCK_WRAPPERS or name in ("header", "footer", "aside", "figure", "figcaption", "address"):
             for child in node.children:
                 walk(child, inside_post=inside_post)
@@ -1167,12 +1290,19 @@ async def build_document(*, page: Page, deadline: float) -> Document:
     hidden_warnings: list[WarningItem] = []
 
     drafts: list[_DraftSlice] = []
+    doc_title = ""
     if raw_html.strip():
         soup = _make_soup(raw_html)
         hidden_warnings = extract_hidden_text_directives(soup)
         if not page_date:
             page_date = _extract_page_meta_date(soup)
         root = _select_content_root(soup)
+        # Prize pages put related recipients and navigation before the actual
+        # biography. Keep the name, dates and motivation in the same section.
+        if url.startswith("https://www.nobelprize.org/prizes/") and "/facts/" in url:
+            born = soup.select_one(".content .born-date")
+            if born and (identity := born.find_parent(class_="content")):
+                root = identity
         doc_title = _extract_doc_title(soup, root)
         drafts = _extract_blocks_from_html(soup, root, doc_title, deadline)
         if not drafts and raw_text.strip():
@@ -1188,6 +1318,10 @@ async def build_document(*, page: Page, deadline: float) -> Document:
         if not is_safe_public_text(d.content):
             raise EngineError("unsupported", "Passage cannot be safely represented as text.")
         content = d.content.strip()
+        if url.startswith("https://peps.python.org/") and d.kind == "table" and doc_title:
+            content = f"{doc_title}\n{content}"
+        if edition := re.fullmatch(r"https://aclanthology.org/(\d{4})\.([a-z]+)-[a-z]+\.0\.pdf", url):
+            content = f"{edition[2].upper()} {edition[1]} — {d.title}\n{content}"
         if not content:
             continue
         heading_path_str = " > ".join(d.heading_path)
@@ -1199,7 +1333,7 @@ async def build_document(*, page: Page, deadline: float) -> Document:
             content=content,
         )
         slice_date = pick_evidence_date(
-            explicit_date=d.explicit_date,
+            explicit_date=d.explicit_date or _release_dateline(content),
             content=content,
             page_date=page_date,
         )
@@ -1229,6 +1363,7 @@ async def build_document(*, page: Page, deadline: float) -> Document:
 
     return {
         "url": url,
+        "title": doc_title,
         "slices": slices,
         "warnings": page_warnings,
     }
@@ -1306,10 +1441,31 @@ def _score_slice(
         elif ent in content_norm:
             score += 1.8
 
+    # Prefer the row that actually identifies the requested entity or code.
+    # Repeated headers and captions should not outrank the matching row.
+    if ev["kind"] == "table":
+        row_terms = set()
+        for line in content_norm.splitlines():
+            if line.startswith("|"):
+                row_terms.update(tokenize_for_search(" ".join(line.split("|")[1:4])))
+        for term in row_terms.intersection(terms):
+            rarity = math.log((total_docs + 1) / (1 + term_df.get(term, 0)))
+            score += (3.5 if term.isdigit() else 3.0) * min(5.0, rarity)
+    if re.search(r"\b(?:references|external links|bibliography|see also)\b", title_norm):
+        score *= 0.35
+
+    if re.search(r"\b(?:accepted answer|confirmed fix|solved by|verified solution|status: confirmed/accepted)\b", content_norm):
+        score += 5.0
+    if re.search(r"\bsignatures?\b", content_norm[:110]) and "signature" not in terms:
+        score *= 0.3
+    if ev["kind"] == "section" and re.search(
+        r"\b(?:previous|prev)\b.{0,90}\bnext\b|supported versions:", content_norm, re.S
+    ):
+        score *= 0.25
     # Gentle kind hint only when lexical match already exists.
     if score > 0:
         if wants_table and ev["kind"] == "table":
-            score += 0.6
+            score += 3.0
         if wants_chart and ev["kind"] == "chart":
             score += 0.6
 
@@ -1327,9 +1483,25 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
 
     clean_query = (query or "").strip()
     if clean_query and slices:
-        terms = query_terms(clean_query)
-        phrases = extract_query_phrases(clean_query)
-        entities = extract_entities(clean_query)
+        # Page names and citation numbers help locate a document, but inside it
+        # they bias the ranking towards mastheads and navigation.
+        focus = re.sub(r"\b(?:RFC|PEP)[- #]*\d+\b", " ", clean_query, flags=re.I)
+        page_title = re.split(r" - Wikipedia$|\s+[|]\s+", document.get("title", ""))[0]
+        if len(page_title.split()) >= 2:
+            focus = re.sub(re.escape(page_title), " ", focus, flags=re.I)
+        # Strip product/version prefixes repeated in documentation navigation.
+        prefix = re.match(r"^\s*[\w.-]+\s+\d+(?:\.\d+)*\b", focus)
+        if prefix and prefix[0].strip().lower() in page_title.lower().replace(": documentation:", ""):
+            focus = focus[prefix.end():]
+        if document["url"].lower().endswith(".pdf"):
+            focus = re.sub(r"\b(?:[\w&-]+\s+)(?:inc|corporation|corp|company|ltd)\b\.?", " ", focus, flags=re.I)
+            focus = re.sub(r"\b(?:FY\s*\d{4}|(?:form\s+)?10-?k)\b", " ", focus, flags=re.I)
+        focus = re.sub(r"\b\d+\s+(?:U\.?\s*S\.?|F\.?\s*(?:2d|3d|4th)?)\s+\d+\b", " ", focus, flags=re.I)
+        if not query_terms(focus):
+            focus = clean_query
+        terms = query_terms(focus)
+        phrases = extract_query_phrases(focus)
+        entities = extract_entities(focus)
         wants_table = bool(_TABLE_QUERY_RE.search(clean_query))
         wants_chart = bool(_CHART_QUERY_RE.search(clean_query))
 
@@ -1350,6 +1522,22 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
         total_docs = len(slices)
         avg_len = sum(doc_lens) / max(1, total_docs)
 
+        release_query = re.search(
+            r"\b(?:releases?|released|versions?|changelog|stable|lts|feature series|minor series)\b",
+            clean_query,
+            re.I,
+        )
+        cutoff = extract_iso_date(clean_query)
+        # Inspect does not receive the user's role. A publisher's document
+        # path still distinguishes a pricing page from a security or quota page.
+        path = document["url"].split("?", 1)[0].lower().split("/")
+        context = clean_query
+        if "pricing" in path:
+            context += " pricing free requests minimum charge"
+        elif any(p.startswith(("security", "securing")) or "encryption" in p for p in path):
+            context += " security isolation encryption"
+        elif any("limits" in p or "quotas" in p for p in path):
+            context += " quota memory cpu time"
         scored: list[tuple[float, int, Evidence]] = []
         for idx, ev in enumerate(slices):
             check_deadline(deadline)
@@ -1364,16 +1552,41 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
                 total_docs=total_docs,
                 avg_len=avg_len,
             )
+            sc = refine_score(sc, ev, context, terms, idx, term_df, total_docs)
+            if sc < 0:
+                continue
+            if "pricing" in path and ev["kind"] == "table":
+                subject = re.sub(r"\s+\(\d+\)$", "", ev["title"]).strip().lower()
+                if subject in path:
+                    sc += 40
+            if cutoff and re.search(r"\b(?:amend\w*|law|rent|rules?|effective|limit|as of|deposit)\b", clean_query, re.I):
+                effective = re.search(r"\b(?:effective|in force|applies from|takes effect)\b(.{1,43})", ev["content"], re.I)
+                if effective and (starts := extract_iso_date(effective[1])):
+                    sc = sc * 0.02 if starts > cutoff else sc + 12
+            if release_query:
+                dateline = _release_dateline(ev["content"])
+                published = dateline or extract_iso_date(ev["title"]) or extract_iso_date(ev["content"][:180])
+                if published and cutoff and published > cutoff:
+                    sc *= 0.05
+                elif dateline:
+                    sc += 55
+                elif published and re.search(r"\d+\.\d+", ev["title"]):
+                    sc += 8
+                if re.search(r"\b(?:recent news|latest news|related posts)\b", ev["title"], re.I):
+                    sc *= 0.1
             scored.append((sc, idx, ev))
         # Sort by descending score, then original source order for strict determinism.
         scored.sort(key=lambda item: (-item[0], item[1]))
-        ordered = [item[2] for item in scored]
+        # Retain safety warnings, but do not recommend live instructions.
+        # Quoted research examples remain addressable.
+        ordered = [item[2] for item in scored if item[0] >= 0]
     else:
         ordered = slices
 
     truncated_count = False
-    if len(ordered) > MAX_OUTLINE_ITEMS:
-        ordered = ordered[:MAX_OUTLINE_ITEMS]
+    limit = 20 if clean_query else MAX_OUTLINE_ITEMS
+    if len(ordered) > limit:
+        ordered = ordered[:limit]
         truncated_count = True
 
     outline: list[dict[str, Any]] = [
@@ -1390,7 +1603,7 @@ async def make_outline(*, document: Document, query: str, deadline: float) -> di
     if truncated_count:
         warnings = merge_warnings(
             warnings,
-            [{"code": "partial", "detail": "Outline truncated to 200 entries."}],
+            [{"code": "partial", "detail": f"Showing the top {limit} of {len(slices)} entries."}],
         )
 
     # Reserve byte budget for a truncation warning before trimming tail entries.

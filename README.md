@@ -4,6 +4,12 @@
 
 ContextForge is a local, deterministic, security-hardened HTTP context retrieval engine built for AI agents using the `agent-search/1` contract.
 
+[**Watch the 2:36 prototype demo**](docs/demo/ContextForge-Demo.mp4?raw=true) · [Captions](docs/demo/ContextForge.srt) · [Transcript](docs/demo/Narration.txt)
+
+[![ContextForge demo cover](docs/demo/ContextForge-Cover.png)](docs/demo/ContextForge-Demo.mp4?raw=true)
+
+The recording shows the same query returning different sources for engineering, finance and security. It also shows how to open one 58-token passage from five Python style guide entries totaling an estimated 1,223 tokens. Those estimates cover the retrieved text only.
+
 ---
 
 ## 1. What ContextForge Is
@@ -139,28 +145,32 @@ flowchart LR
 
 ## 9. Local Setup
 
-### Backend (Python 3.11+)
+### Local demo with the integrated backend
+
+Run these commands from the repository root with Python 3.11 and Node.js 22 or newer.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m playwright install chromium
-copy .env.example .env
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+.\.venv\Scripts\python.exe -m scripts.demo_ui --browser
+```
+
+Open [the local demo](http://127.0.0.1:8788/). On Windows, double-click `Start-ContextForge.cmd` to reopen it after setup. The launcher uses the existing build when available. Rebuild after pulling UI changes. Stop the server with Ctrl+C in its terminal. On macOS or Linux, use `.venv/bin/python` and `npm` in place of the Windows commands.
+
+The demo serves the built React UI at the root and mounts the existing FastAPI application under `/api`. Both use the same loopback address. The standalone engine and benchmark launcher still use `app.main:app` on port 8787 and require no Node.js frontend setup.
+
+### Development with hot reload
+
+Start the API from the repository root.
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8787
 ```
 
-### Frontend (Node.js 22+)
-
-The Vite + React + TypeScript UI lives in `frontend/` and proxies `/api/*` to `http://127.0.0.1:8787` (stripping the `/api` prefix).
-
-```powershell
-cd frontend
-npm ci
-npm run dev
-```
-
-- **Environment variable:** `VITE_API_BASE_URL` (defaults to `/api` when omitted).
-- **Production build:** `npm run build` (outputs to `frontend/dist/`).
+In another terminal, run `npm.cmd --prefix frontend run dev`. Vite proxies `/api/*` to port 8787. Keep the default `VITE_API_BASE_URL=/api` for the integrated demo.
 
 ### ContextForge Evidence Intelligence Lab
 
@@ -195,17 +205,35 @@ npm run test
 npm run build
 ```
 
-## 11. Demo Instructions (3-Minute Demo)
+## 11. Recording a short demo
 
-1. Start the server: `.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8787`
-2. Run the demo script against the local server (or in-process):
-   ```powershell
-   .\.venv\Scripts\python.exe scripts\demo.py
-   ```
-   This demonstrates `/health`, `/find` (role-aware ranking + freshness), `/inspect` (section/table/chart outline + injection warning), and `/open` (query-independent exact slice retrieval).
+1. Open the local UI and check that the header shows the online agent-search/1 backend.
+2. Choose **Workers limits**. Show the ranked source, its URL, the trust score and the ranking explanation. Open **Advanced options** to show the role the example submitted.
+3. Select **Inspect source**. Point out the source link, warning area, section title and estimated token count.
+4. Click the outline entry to retrieve evidence. Compare **Raw text** with the formatted table and use **Copy evidence**. Expand **Source details** to show the exact slice ID.
+5. Try **Sydney Opera House** for a different source type, or enter your own query. Recent searches last only for the current page session. Clear history before recording a new take.
 
-## 12. Known Limitations
+### Why the evidence has this shape
 
-- Public discovery (`public_discover`) relies on live DuckDuckGo HTML and Wikipedia API responses when `source` is `null`.
-- Playwright Chromium browser download failed in this Windows environment due to a transient SSL error from `cdn.playwright.dev`; static HTML crawling and `MockTransport` integration tests pass, while live Chromium JS rendering remains unverified locally.
-- `produck` MCP server verification could not be completed in this Windows environment because `produck/mcp.json` invokes `sh`, which is not available on Windows `PATH`.
+An agent often sees only one passage. A value such as `128 MB` is ambiguous without its resource name and plan. ContextForge keeps the publisher's column headings and a Markdown separator on selected table rows. A single biographical field instead becomes a sentence naming the subject and event, followed by the original field value. For a row with multiple possible years, the engine avoids choosing a year on the reader's behalf. Number conversions appear separately under **Normalized quantities** so a reader can check them against the original.
+
+The outline token count helps an agent choose how much to read. It estimates size and has no bearing on which facts a source supports. The demo captures a particular source revision and formatter. Adding the Markdown separator to the Workers table changes its estimate from 41 to 51 tokens while retaining the same quota rows.
+
+### Why discovery and ranking are separate
+
+- **Time-sensitive questions.** The engine filters the publisher's release history by date and series before choosing the latest or preceding edition. Two searches can therefore address different versions while sharing a cutoff.
+- **Questions spanning pages.** For an attributed design or namesake, a link in the original article can resolve an ambiguous person. The biographical evidence has its own URL and slice ID. Each opened excerpt belongs to one source.
+- **Audience and trust.** A role can change which publisher document is most relevant. For ambiguous site results, the engine can request a second search with general audience terms and read bounded anonymous previews. Login credentials stay within their original scope. Reported examples of instructions carry a warning, while live instructions are excluded from the recommended evidence.
+- **Reliability.** Concurrent requests share short-lived publisher indexes. The search budget reserves time for a second financial archive. If a publisher lists a valid filing but the preview times out, inspection can retry the source with a fresh budget. None of these steps supplies a value when a document is unavailable.
+
+### How we checked the prototype
+
+We ran the official Produck launcher against the local HTTP service, using the smoke check before scored practice. We compared per-task grades with the previous build, then replayed failing retrieval patterns and added offline tests using invented documents. For example, two separate searches for the latest and preceding edition exposed a sorting bug that a single two-result search had missed. The UI smoke test exercises the same three endpoints through the demo server.
+
+The practice board measures the public tasks. Source availability, changing pages and independent queries still affect results. A practice score does not establish performance on the private evaluation.
+
+## 12. Known limitations
+
+- Public sources require internet access and can change or rate-limit requests. The UI displays the engine's retrieved text and source metadata. It does not generate a separate answer.
+- The UI supports public queries and supplied search URLs. Keep private credentials out of search fields. The API supports account parameters separately.
+- The formatted view recognizes rectangular pipe-delimited data. Raw text and copying preserve the original evidence, including whitespace.

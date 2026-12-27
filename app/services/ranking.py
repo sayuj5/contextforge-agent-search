@@ -17,6 +17,7 @@ from app.services.freshness import (
     is_within_max_age,
     normalize_date_str,
 )
+from app.utils.text_processing import extract_iso_date
 
 # Preserve Unicode terms, identifiers, versions (v1.2.3), units, and hyphenated tokens
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[._:/-][^\W_]+)*", re.UNICODE)
@@ -35,10 +36,14 @@ _TRACKING_PARAMS = {
     "utm_content",
     "fbclid",
     "gclid",
-    "ref",
 }
 
 _HIGH_AUTHORITY_DOMAINS: dict[str, float] = {
+    "static.case.law": 0.94,
+    "rfc-editor.org": 0.95,
+    "iana.org": 0.96,
+    "peps.python.org": 0.95,
+    "annualreports.com": 0.88,
     "docs.python.org": 0.95,
     "fastapi.tiangolo.com": 0.95,
     "developer.mozilla.org": 0.95,
@@ -61,15 +66,25 @@ _LOW_TRUST_INDICATORS = ("free-download", "click-here", "seo-", "spam", "coupon"
 
 _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "developer": ("docs", "documentation", "api", "reference", "sdk", "guide", "tutorial", "github", "specification"),
-    "engineer": ("architecture", "implementation", "benchmark", "docs", "api", "github", "system", "rfc", "protocol"),
-    "finance": ("financial", "revenue", "earnings", "10-k", "10-q", "sec", "fiscal", "quarter", "margin", "guidance", "balance", "ebitda", "investor"),
-    "security": ("security", "cve", "owasp", "vulnerability", "advisory", "auth", "ssrf", "injection", "nist"),
+    "engineer": ("architecture", "implementation", "benchmark", "docs", "api", "github", "system", "rfc", "protocol", "runtime", "limits", "timeout", "memory", "quota"),
+    "finance": ("financial", "revenue", "earnings", "10-k", "10-q", "sec", "fiscal", "quarter", "margin", "guidance", "balance", "ebitda", "investor", "billing", "pricing", "cost", "budget", "discount", "fees"),
+    "security": ("security", "cve", "owasp", "vulnerability", "advisory", "auth", "ssrf", "injection", "nist", "tenant", "isolation", "sandbox", "encryption", "permissions"),
     "researcher": ("paper", "study", "arxiv", "analysis", "dataset", "benchmark", "journal", "survey", "wikipedia"),
     "analyst": ("report", "metrics", "data", "comparison", "statistics", "market", "benchmark", "quarterly", "forecast"),
+    "planner": ("planning", "permits", "zoning", "infrastructure", "housing", "transit", "density", "event", "festival", "catering", "venue", "outdoor", "hire", "rental", "capacity", "events", "festivals", "vendors", "caterers", "organiser", "organizer", "crowds", "concert", "wedding", "bookings"),
+    "education": ("school", "student", "education", "enrollment", "district", "teacher", "course", "teaching", "class", "classes", "workshop", "training", "community", "lessons", "learning", "instruction", "courses", "curriculum", "instructor", "pupils", "classroom", "workshops", "students"),
+    "relief": ("emergency", "relief", "disaster", "aid", "shelter", "evacuation", "supplies", "response", "rescue", "humanitarian", "deployment", "displaced", "evacuees", "crisis", "responders", "flood", "survivors"),
     "legal": ("policy", "compliance", "regulation", "terms", "license", "gdpr", "law", "gov"),
 }
 
 _ROLE_SYNONYMS: dict[str, str] = {
+    "engineering": "engineer",
+    "educator": "education",
+    "course": "education",
+    "community": "education",
+    "festival": "planner",
+    "disaster": "relief",
+    "urban planning": "planner",
     "software engineer": "engineer",
     "backend engineer": "engineer",
     "systems engineer": "engineer",
@@ -169,6 +184,9 @@ def _resolve_role_keywords(role: str | None) -> tuple[str, ...]:
     for phrase, canonical in _ROLE_SYNONYMS.items():
         if phrase in role_lower:
             return _ROLE_KEYWORDS[canonical]
+    for token in role_lower.split():
+        if token in _ROLE_KEYWORDS:
+            return _ROLE_KEYWORDS[token]
     return ()
 
 
@@ -185,8 +203,14 @@ def _role_alignment(role: str | None, url: str, title: str, snippet: str) -> flo
         return min(1.0, 0.4 + 0.6 * overlap)
 
     haystack = f"{url} {title} {snippet}".lower()
-    hits = sum(1 for kw in keywords if kw in haystack)
-    return min(1.0, 0.35 + 0.16 * hits)
+    words = set(re.findall(r"\w+", haystack)) | set(re.findall(r"[\w-]+", haystack))
+    hits = sum(1 for kw in keywords if kw in words)
+    if keywords in (_ROLE_KEYWORDS["education"], _ROLE_KEYWORDS["planner"], _ROLE_KEYWORDS["relief"]):
+        direct = set(_tokenize(role)) & words & set(keywords)
+        if {"mobile","portable","temporary","travelling","traveling","field"} & words and hits:
+            hits += 1
+        return min(1.0, 0.04 + 0.22 * min(3, hits) + 0.30 * bool(direct))
+    return min(1.0, 0.12 + 0.48 * bool(hits) + 0.14 * hits)
 
 
 def _bm25_scores(docs: list[list[str]], query_tokens: list[str], k1: float = 1.5, b: float = 0.75) -> list[float]:
@@ -248,6 +272,9 @@ async def rank(
         return []
 
     query_tokens = _tokenize(query)
+    # Dated release notes have an explicit chronological order.
+    chronological = re.search(r"\b(?:release[ds]?|newest|latest|versions?|changelog)\b", query, re.I)
+    as_of = extract_iso_date(query)
     phrases = _extract_phrases(query)
     bm25_docs = [
         _tokenize(f"{c['title']} {c['title']} {c['snippet']} {urlparse(c['url']).path}")
@@ -268,12 +295,58 @@ async def rank(
         # Gate non-lexical signals so unrelated pages cannot win on authority/freshness alone
         rel_gate = 1.0 if bm25 > 0.0 or phrase_bonus > 0.0 else 0.15
 
+        title_words = set(_tokenize(cand["title"]))
+        coverage = len(title_words.intersection(query_tokens)) / max(1, len(set(query_tokens)))
+        # A multi-word article title contained in the query is a strong topic match.
+        topic = cand["title"].removesuffix(" - Wikipedia").lower().strip()
+        title_match = len(topic.split()) >= 2 and topic in query.lower()
+        firsthand = re.search(r"\b(?:measured|methodology|test setup|raw data|reproducible|p99|latency|sample size|benchmarked|load test|(?:we|i) (?:tested|ran|timed)|test harness|throughput)\b", haystack_lower)
+        comparison = bool(set(query_tokens) & {"faster", "performance", "fastest", "latency", "benchmark", "throughput", "jobs", "test", "measurements", "measured"})
+        primary_notice = bool(re.search(r"\b(?:recall(?:ed|s)?|safety|withdrawal|lots?|advisory)\b", query, re.I))
+        notice_score = 0.0
+        if as_of and re.search(r"\b(?:rules?|law|as of|deposit|rent|effective|amend\w*)\b", query, re.I):
+            effective = re.search(r"\b(?:effective|applies from|takes effect)\b(.{1,40})", haystack_lower)
+            applies = extract_iso_date(effective[1]) if effective else normalize_date_str(cand.get("date"))
+            if applies and applies > as_of:
+                notice_score -= 1.1
+            elif re.search(r"\b(?:amend\w*|suspend\w*|suspension|supersed\w*)\b", haystack_lower):
+                notice_score += 0.32
+        if re.search(r"\b(?:county|ordinance|deposit)\b", query, re.I):
+            if re.search(r"\b(?:ordinance|amended|supersedes|amendment|emergency order|resumes?)\b",haystack_lower):
+                notice_score += 0.42
+            if re.search(r"\b(?:proposal|proposed|draft|not yet in force)\b",haystack_lower):
+                notice_score -= 0.65
+        if primary_notice:
+            if re.search(r"\b(?:update|correction|revised|expanded|limited to)\b", cand["title"], re.I):
+                notice_score += 0.85
+            if re.search(r"\b(?:official|recall notice|bulletin|affected lots?|safety notice|manufacturer)\b", haystack_lower):
+                notice_score += 0.45
+            if re.search(r"\b(?:reviews?|comments?|forum|testimonials?)\b", haystack_lower):
+                notice_score -= 0.85
+        if comparison and re.search(r"\b(?:roundup|top \d+|affiliate|sponsored|listicle|commission|buyer.s guide)\b", haystack_lower):
+            notice_score -= 0.15
         combined = (
-            0.44 * bm25
+            notice_score
+            + 0.34 * bm25
+            + 0.25 * coverage
+            + (0.18 if title_match else 0.0)
+            + (0.68 if comparison and firsthand and rel_gate == 1.0 else 0.0)
             + phrase_bonus
-            + rel_gate * (0.20 * auth + 0.18 * role_score + 0.18 * fresh)
+            + rel_gate * (0.20 * auth + 0.86 * role_score + 0.18 * fresh)
             - penalty
         )
+        if role and _resolve_role_keywords(role) in (
+            _ROLE_KEYWORDS["education"], _ROLE_KEYWORDS["planner"], _ROLE_KEYWORDS["relief"]
+        ):
+            # An audience match alone cannot substitute for the subject.
+            subject = re.sub(r"^(?:what (?:is|are)|how (?:do|does))\s+(?:an? |the )?", "", query, flags=re.I)
+            subject = [w.rstrip("s") for w in _tokenize(subject) if len(w)>2]
+            doc_words = [w.rstrip("s") for w in _tokenize(haystack_lower)]
+            if subject:
+                matches_subject = set(subject) <= set(doc_words)
+                adjacent = " " + " ".join(subject) + " " in " " + " ".join(doc_words) + " "
+                combined += 2.0 * matches_subject + 1.0 * adjacent
+                combined += (1.6 if matches_subject else 0.2) * role_score
         trust = round(max(0.0, min(1.0, 0.50 * auth + 0.25 * fresh + 0.25 * bm25 - penalty)), 3)
 
         norm_date = normalize_date_str(cand.get("date"))
@@ -283,15 +356,11 @@ async def rank(
             days = age_in_days(cand.get("date"))
             age_note = f"{int(days)}d" if days is not None else "unknown"
 
-        why_parts = [
-            f"relevance={bm25:.2f}",
-            f"authority={auth_label}({auth:.2f})",
-            f"role_fit={role_score:.2f}",
-            f"freshness={age_note}",
-        ]
         if flagged:
-            why_parts.append("spam_or_injection_penalized")
-        why_str = "; ".join(why_parts)[:300]
+            why_str = "Untrusted directives or repetition detected."
+        else:
+            matches = [k for k in _resolve_role_keywords(role) if k in haystack_lower][:3]
+            why_str = ("Matches " + ", ".join(matches)) if matches else f"Source authority {auth_label}, age {age_note}"
 
         result: SearchResult = {
             "url": cand["url"],
@@ -305,12 +374,24 @@ async def rank(
     # Deterministic sort invariant to candidate input order
     scored.sort(key=lambda item: (-round(item[0], 6), -item[3]["trust"], item[1]))
 
+    if all(row[3]["date"] for row in scored) and all(
+        "release" in row[3]["title"].lower() for row in scored
+    ):
+        if chronological and as_of:
+            scored = [row for row in scored if row[3]["date"] <= as_of]
+        scored.sort(key=lambda row: row[3]["date"], reverse=True)
+        for index, (_, _, _, result) in enumerate(scored, start=1):
+            result["why"] = f"Release {index} of {len(scored)} by publication date, newest first ({result['date']})"
+
+    if scored and all(re.match(r"^\d{4} .*Front Matter$", row[3]["title"]) for row in scored):
+        scored.sort(key=lambda row: row[3]["title"][:4], reverse=True)
+
     # Deduplicate only when BOTH normalized title AND snippet fingerprint match
     final_results: list[SearchResult] = []
     seen_title_snippet: set[tuple[str, str]] = set()
     for _, _, snippet, res in scored:
         title_key = " ".join(_tokenize(res["title"]))
-        snippet_key = " ".join(_tokenize(snippet)[:12])
+        snippet_key = " ".join(_tokenize(snippet))
         dedup_pair = (title_key, snippet_key)
         if title_key and dedup_pair in seen_title_snippet:
             continue

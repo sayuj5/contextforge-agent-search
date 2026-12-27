@@ -4,11 +4,12 @@ import { AppShell, type AppView } from "./components/AppShell";
 import type { HealthStatus } from "./components/HealthIndicator";
 import { SearchWorkspace } from "./components/SearchWorkspace";
 import { EvidenceLab, type LabWorkspaceContext } from "./features/evidence-lab";
-import type {
-  OpenResponse,
-  OutlineItem,
-  SearchResultItem,
-  WarningOut,
+import {
+  CONTRACT_VERSION,
+  type OpenResponse,
+  type OutlineItem,
+  type SearchResultItem,
+  type WarningOut,
 } from "./types/api";
 
 export function App() {
@@ -34,7 +35,7 @@ export function App() {
         if (controller.signal.aborted) {
           return;
         }
-        if (res.status === "ok") {
+        if (res.status === "ok" && res.contract === CONTRACT_VERSION) {
           setHealthStatus("online");
           setHealthContract(res.contract);
         } else {
@@ -43,7 +44,7 @@ export function App() {
         }
       })
       .catch((err) => {
-        if (err instanceof DOMException && err.name === "AbortError") {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
           return;
         }
         setHealthStatus("offline");
@@ -108,16 +109,24 @@ export function App() {
       onViewChange={setActiveView}
       labSliceCount={totalLabSlices}
     >
-      <div hidden={activeView !== "search"}>
-        <SearchWorkspace
-          onSearchCaptured={handleSearchCaptured}
-          onSourceInspected={handleSourceInspected}
-          onSliceOpened={handleSliceOpened}
-        />
-      </div>
-      {activeView === "lab" ? (
-        <EvidenceLab context={labContext} onSliceOpened={handleSliceOpened} />
-      ) : null}
+      {healthContract && healthContract !== CONTRACT_VERSION ? (
+        <p role="alert" className="alert alert-error">
+          API version mismatch. This interface requires {CONTRACT_VERSION}.
+        </p>
+      ) : (
+        <>
+          <div hidden={activeView !== "search"}>
+            <SearchWorkspace
+              onSearchCaptured={handleSearchCaptured}
+              onSourceInspected={handleSourceInspected}
+              onSliceOpened={handleSliceOpened}
+            />
+          </div>
+          {activeView === "lab" ? (
+            <EvidenceLab context={labContext} onSliceOpened={handleSliceOpened} />
+          ) : null}
+        </>
+      )}
     </AppShell>
   );
 }

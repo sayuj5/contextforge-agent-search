@@ -166,7 +166,7 @@ export function InspectionPanel({
                     <span>{entry.title}</span>
                   </span>
                   <span className="badge">
-                    {entry.kind} · {entry.tokens} tok
+                    {entry.kind} · {entry.tokens} tokens
                   </span>
                 </button>
               </div>
