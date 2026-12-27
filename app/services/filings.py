@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from html import escape
 
 from bs4 import BeautifulSoup
+from lxml import etree
 
 from app.services.pdf_reader import _STATEMENT
 
@@ -112,6 +113,32 @@ def statement_html(soup: BeautifulSoup) -> str | None:
     return "".join(statements) or None
 
 
+def _extract_statement(html: str) -> str | None:
+    """Narrow a full HTML filing to candidate tables before building Python objects."""
+    tree = etree.HTML(html, parser=etree.HTMLParser(no_network=True, recover=True))
+    if tree is None:
+        return None
+    sections = []
+    for table in tree.xpath(
+        "//*[contains(concat(' ',normalize-space(@class),' '),' sec-filing-container ')]//table"
+    ):
+        text = " ".join(table.itertext()).casefold()
+        if "total assets" not in text or "total current assets" not in text:
+            continue
+        context = table.xpath("preceding::text()[position() <= 9]")
+        prefix = " ".join(t.strip() for t in context if t.strip())
+        if not _STATEMENT.search(prefix):
+            continue
+        fragment = etree.tostring(table, method="html", encoding="unicode", with_tail=False)
+        sections.append(f'<div class="sec-filing-container">{escape(prefix)}{fragment}</div>')
+    if sections:
+        statement = statement_html(BeautifulSoup("".join(sections), "lxml"))
+        if statement:
+            return statement
+    # Preserve the full parser for uncommon layouts and malformed tables.
+    return statement_html(BeautifulSoup(html, "lxml"))
+
+
 # Only the normalized public statement is cached. Requests with accounts
 # cannot populate or consume this cache.
 _statements: OrderedDict[str, tuple[float, str]] = OrderedDict()
@@ -126,7 +153,7 @@ async def prepare(url: str, deadline: float, read: Callable[[str, float], Awaita
     if prepared(url):
         return True
     html = await read(url, deadline)
-    table = await asyncio.to_thread(lambda: statement_html(BeautifulSoup(html, "lxml")))
+    table = await asyncio.to_thread(_extract_statement, html)
     if not table or len(table) > 200_000:
         return False
     _statements[url] = (time.monotonic() + 300, table)

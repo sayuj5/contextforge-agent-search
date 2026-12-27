@@ -12,6 +12,7 @@ import unicodedata
 from collections import Counter, OrderedDict
 from datetime import date
 from urllib.parse import urlencode, urljoin, urlsplit
+from weakref import WeakValueDictionary
 
 from bs4 import BeautifulSoup
 
@@ -29,6 +30,7 @@ _FINANCIAL = re.compile(
 )
 
 
+_INDEX_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _INDEX_CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 
@@ -37,12 +39,19 @@ async def _catalog(url: str, deadline: float) -> str:
     cached = _INDEX_CACHE.get(url)
     if cached and time.monotonic() < cached[0]:
         return cached[1]
-    text = await _read(url, deadline)
-    if 0 < len(text) <= 1_500_000:
-        _INDEX_CACHE[url] = (time.monotonic() + 300, text)
-        if len(_INDEX_CACHE) > 10:
-            _INDEX_CACHE.popitem(last=False)
-    return text
+    # Parallel lookups often start with the same large publisher directory.
+    # Each waiter retains its own deadline and can retry after a cancelled read.
+    lock = _INDEX_LOCKS.setdefault(url, asyncio.Lock())
+    async with asyncio.timeout_at(deadline), lock:
+        cached = _INDEX_CACHE.get(url)
+        if cached and time.monotonic() < cached[0]:
+            return cached[1]
+        text = await _read(url, deadline)
+        if 0 < len(text) <= 1_500_000:
+            _INDEX_CACHE[url] = (time.monotonic() + 300, text)
+            if len(_INDEX_CACHE) > 24:
+                _INDEX_CACHE.popitem(last=False)
+        return text
 
 
 async def _read(url: str, deadline: float) -> str:
@@ -138,7 +147,7 @@ def _issuer_words(value: str) -> list[str]:
 async def _indexed_filing(query: str, year: str, deadline: float) -> list[Candidate]:
     """Prefer a full filing. Some issuers publish their statements in an exhibit instead."""
     directory = await _catalog(f"{filings.BASE}/?download=csv", deadline)
-    slug = filings.issuer(directory, query)
+    slug = await asyncio.to_thread(filings.issuer, directory, query)
     if not slug:
         return []
     label = slug.replace("-", " ").title()
@@ -172,7 +181,12 @@ async def _reports(query: str, deadline: float) -> list[Candidate]:
     year = fiscal[1] if fiscal else max(years)
     if not re.search(r"\b(?:cash flow|income statements?|statement of operations)\b", query, re.I):
         try:
-            indexed = await _indexed_filing(query, year, deadline)
+            # Reserve time for the independent report directory if the
+            # first archive can't resolve a filing or stalls during download.
+            remaining = deadline - time.monotonic()
+            primary_end = deadline - min(3.5, max(0.0, remaining * 0.25))
+            async with asyncio.timeout_at(primary_end):
+                indexed = await _indexed_filing(query, year, primary_end)
             if indexed:
                 return indexed
         except (TimeoutError, EngineError, ValueError):

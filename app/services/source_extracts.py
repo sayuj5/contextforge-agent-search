@@ -125,6 +125,8 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
     def paragraphs(pattern):
         for ev in sections:
             for text in ev["content"].split("\n\n"):
+                if key == "compatibility":
+                    text = " ".join(text.split())
                 if re.search(pattern, text, re.I) and len(text) <= 1050:
                     yield ev, text
 
@@ -188,8 +190,15 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
             if "annotation" in p.lower() or "generic" in p.lower()
         ]
         if relevant and "generic" in title.lower():
-            runtime = next(paragraphs(r"in runtime context|become generic using|runtime support"), None)
-            parts = relevant[:1] + ([runtime] if runtime else relevant[1:2])
+            annotation = next(paragraphs(r"starting with Python .{0,60}from __future__ import"), None)
+            if annotation:
+                runtime = next(
+                    paragraphs(r"become generic using|runtime support|starting with Python .{0,45}built.in"), None
+                )
+                parts = relevant[:1] + [annotation] + ([runtime] if runtime else [])
+            else:
+                runtime = next(paragraphs(r"in runtime context|become generic using|runtime support"), None)
+                parts = relevant[:1] + ([runtime] if runtime else relevant[1:2])
             return _section(doc, key, title, parts)
     return None
 
