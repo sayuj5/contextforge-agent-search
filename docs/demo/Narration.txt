@@ -1,47 +1,33 @@
-00:00  Why spend thousands of tokens on an entire web page when the answer fits in one sentence?
+00:00  As an AI agent loses one of its sources, which part of its answer can you still trust? We're Team NullForge, and that's the question behind ContextForge.
 
-00:06  We're NullForge. For Hack the Flame, we built ContextForge, a search engine that helps AI agents pick out the evidence they need.
+00:10  We built a search engine that gives agents the original evidence and a way to see what's missing. Here's the working prototype.
 
-00:15  This working prototype uses React and TypeScript. Behind it is the same Python service that an agent calls.
+00:20  We built the interface in React and TypeScript. It calls the same Python and FastAPI backend an agent would use.
 
-00:22  We built the backend with FastAPI. It offers three operations. Find ranks sources. Inspect maps a document. Open returns the selected evidence.
+00:30  Find ranks sources for the agent's role. Inspect maps the page. Open returns a specific passage. Let's say we're deciding whether to run a new service on Cloudflare Workers.
 
-00:34  I'll search for Cloudflare Workers, then open Advanced options.
+00:41  I'll search as an engineer first. The limits page comes up with a reason for the match.
 
-00:38  Our engineer needs resource limits. I'll set the role to engineering and leave the other filters blank.
+00:50  Before I open anything, I can see the safety check and the estimated cost of this section. Here's why the table matters: 10 milliseconds on the free plan, five minutes on the paid plan.
 
-00:44  First up is Cloudflare's own limits page. We see a trust score and a reason for the ranking.
+01:00  Without those column headers, an agent could easily quote the wrong CPU limit. I'll add the whole passage to the Lab, then change just the role to finance.
 
-00:50  Inspect fetches that page and returns a compact outline, with token estimates and any safety warnings.
+01:10  Same query, different source. Now we get the pricing page. There's the minimum charge: $5 per account, per month.
 
-00:57  This section is estimated at just 41 tokens. Let's open it.
+01:20  I'll keep that passage too. And for the security team, we get a third source explaining how Cloudflare separates tenants.
 
-01:02  The table compares the free and paid plans. Both list a memory limit of 128 MB.
+01:30  Now we've collected three passages. Do we need all three for a cost and performance brief? In the Evidence Intelligence Lab, I'll specify three phrases to look for:
 
-01:09  Raw text shows exactly what the agent receives. We can copy it without the rest of the page.
+01:40  CPU time, Workers Paid, and minimum charge. Each match points back to the passage it came from.
 
-01:15  Source details include the original web address and a slice identifier, so we can trace the evidence.
+01:50  The optimizer compares combinations of whole passages right here in the browser. Two passages cover all three phrases for 161 estimated tokens instead of 292.
 
-01:22  Now I'll keep the query exactly the same and change just the role to finance.
+02:00  It's about 45% less text by token count, and the table stays intact. Watch what happens when I cut the budget too far. The minimum charge goes over budget.
 
-01:27  This time, we get the pricing page. Let's check the minimum monthly charge.
+02:11  Use minimum brings all three matches back. I'll save that snapshot in this tab. Now, for a different test: what if the pricing page goes offline?
 
-01:32  Here it is in the publisher's own words. $5 USD per account, per month.
+02:20  I'll switch it off. This time, the missing price has nothing to do with the budget. Evidence history shows exactly what we lost. We can still check the limits, but the
 
-01:37  Switch to security, and the same query leads us to a third source, the security model.
+02:30  price needs another source. Restoring the page brings the match back. These are exact phrase matches. You can trace a claim to its source and see exactly
 
-01:43  Notice the warning. A chart has no accessible data, so the engine flags the gap instead of guessing its values.
-
-01:50  The evidence explains how Cloudflare separates tenants using V8 isolates.
-
-01:56  For a longer document, let's look up indentation in Python's style guide, PEP 8.
-
-02:02  Inspect returns five entries, totaling an estimated 1,223 tokens.
-
-02:08  If our question is about tabs versus spaces, we can open just that 58-token section.
-
-02:14  The first sentence gives us the answer. Spaces are the preferred indentation method.
-
-02:19  That's about 95% fewer estimated tokens than opening all five entries in this example.
-
-02:26  With ContextForge, agents can find sources for their role, see the token cost up front, and return evidence you can verify.
+02:40  where the evidence runs out before an agent answers.

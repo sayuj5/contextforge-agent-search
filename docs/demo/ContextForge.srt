@@ -1,110 +1,94 @@
 1
-00:00:00,000 --> 00:00:06,079
-Why spend thousands of tokens on an entire
-web page when the answer fits in one sentence?
+00:00:00,000 --> 00:00:06,999
+As an AI agent loses one of its sources,
+which part of its answer can you still trust?
 
 2
-00:00:06,080 --> 00:00:15,079
-We're NullForge. For Hack the Flame, we built ContextForge,
-a search engine that helps AI agents pick out the evidence they need.
+00:00:07,000 --> 00:00:15,999
+We're Team NullForge, and that's the question behind ContextForge.
+We built a search engine that gives agents the original evidence
 
 3
-00:00:15,080 --> 00:00:22,839
-This working prototype uses React and TypeScript.
-Behind it is the same Python service that an agent calls.
+00:00:16,000 --> 00:00:22,999
+and a way to see what's missing.
+Here's the working prototype. We built the interface in React and TypeScript.
 
 4
-00:00:22,840 --> 00:00:34,159
-We built the backend with FastAPI. It offers three operations. Find ranks
-sources. Inspect maps a document. Open returns the selected evidence.
+00:00:23,000 --> 00:00:31,999
+It calls the same Python and FastAPI backend an agent would use.
+Find ranks sources for the agent's role. Inspect maps the page.
 
 5
-00:00:34,160 --> 00:00:38,399
-I'll search for Cloudflare Workers, then open Advanced options.
+00:00:32,000 --> 00:00:41,999
+Open returns a specific passage. Let's say we're deciding
+whether to run a new service on Cloudflare Workers.
 
 6
-00:00:38,400 --> 00:00:44,839
-Our engineer needs resource limits. I'll set the role
-to engineering and leave the other filters blank.
+00:00:42,000 --> 00:00:50,999
+I'll search as an engineer first. The limits page comes up
+with a reason for the match. Before I open anything, I can see
 
 7
-00:00:44,840 --> 00:00:50,839
-First up is Cloudflare's own limits page.
-We see a trust score and a reason for the ranking.
+00:00:51,000 --> 00:00:59,999
+the safety check and the estimated cost of this section.
+Here's why the table matters: 10 milliseconds on the free plan,
 
 8
-00:00:50,840 --> 00:00:57,679
-Inspect fetches that page and returns a compact outline,
-with token estimates and any safety warnings.
+00:01:00,000 --> 00:01:07,999
+five minutes on the paid plan. Without those column headers,
+an agent could easily quote the wrong CPU limit.
 
 9
-00:00:57,680 --> 00:01:02,359
-This section is estimated at just 41 tokens. Let's open it.
+00:01:08,000 --> 00:01:15,999
+I'll add the whole passage to the Lab, then change just the role to finance.
+Same query, different source. Now we get the pricing page.
 
 10
-00:01:02,360 --> 00:01:09,359
-The table compares the free and paid plans. Both list a memory limit of 128 MB.
+00:01:16,000 --> 00:01:23,999
+There's the minimum charge: $5 per account, per month.
+I'll keep that passage too. And for the security team,
 
 11
-00:01:09,360 --> 00:01:15,439
-Raw text shows exactly what the agent receives.
-We can copy it without the rest of the page.
+00:01:24,000 --> 00:01:31,999
+we get a third source explaining how Cloudflare separates tenants.
+Now we've collected three passages.
 
 12
-00:01:15,440 --> 00:01:22,039
-Source details include the original web address
-and a slice identifier, so we can trace the evidence.
+00:01:32,000 --> 00:01:40,999
+Do we need all three for a cost and performance brief?
+In the Evidence Intelligence Lab, I'll specify three phrases to look for:
 
 13
-00:01:22,040 --> 00:01:27,159
-Now I'll keep the query exactly the same and change just the role to finance.
+00:01:41,000 --> 00:01:48,999
+CPU time, Workers Paid, and minimum charge.
+Each match points back to the passage it came from.
 
 14
-00:01:27,160 --> 00:01:32,319
-This time, we get the pricing page. Let's check the minimum monthly charge.
+00:01:49,000 --> 00:01:58,999
+The optimizer compares combinations of whole passages right here in the browser.
+Two passages cover all three phrases for 161 estimated tokens instead of 292.
 
 15
-00:01:32,320 --> 00:01:37,639
-Here it is in the publisher's own words. $5 USD per account, per month.
+00:01:59,000 --> 00:02:06,999
+It's about 45% less text by token count, and the table stays intact.
+Watch what happens when I cut the budget too far.
 
 16
-00:01:37,640 --> 00:01:43,519
-Switch to security, and the same query leads
-us to a third source, the security model.
+00:02:07,000 --> 00:02:14,999
+The minimum charge goes over budget. Use minimum brings all three
+matches back. I'll save that snapshot in this tab.
 
 17
-00:01:43,520 --> 00:01:50,879
-Notice the warning. A chart has no accessible data,
-so the engine flags the gap instead of guessing its values.
+00:02:15,000 --> 00:02:23,999
+Now, for a different test: what if the pricing page goes offline?
+I'll switch it off. This time, the missing price has nothing to do with the budget.
 
 18
-00:01:50,880 --> 00:01:56,239
-The evidence explains how Cloudflare separates tenants using V8 isolates.
+00:02:24,000 --> 00:02:32,999
+Evidence history shows exactly what we lost. We can still check
+the limits, but the price needs another source.
 
 19
-00:01:56,240 --> 00:02:02,119
-For a longer document, let's look up indentation in Python's style guide, PEP 8.
-
-20
-00:02:02,120 --> 00:02:08,159
-Inspect returns five entries, totaling an estimated 1,223 tokens.
-
-21
-00:02:08,160 --> 00:02:14,279
-If our question is about tabs versus spaces,
-we can open just that 58-token section.
-
-22
-00:02:14,280 --> 00:02:19,719
-The first sentence gives us the answer.
-Spaces are the preferred indentation method.
-
-23
-00:02:19,720 --> 00:02:26,559
-That's about 95% fewer estimated tokens
-than opening all five entries in this example.
-
-24
-00:02:26,560 --> 00:02:36,039
-With ContextForge, agents can find sources for their role,
-see the token cost up front, and return evidence you can verify.
+00:02:33,000 --> 00:02:45,100
+Restoring the page brings the match back. These are exact phrase matches.
+You can trace a claim to its source and see exactly where the evidence runs out before an agent answers.
