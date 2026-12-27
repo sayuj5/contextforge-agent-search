@@ -60,9 +60,9 @@ async def test_each_proceedings_passage_stands_alone(year, total):
         f"https://aclanthology.org/{year}.abc-long.0.pdf",
     )
     result = select_extract(doc, "papers accepted")
-    assert any(
-        all(token in line for token in ("ABC", year, total, "Main Conference"))
-        for line in result["content"].splitlines()
+    assert result["content"] == (
+        f"ABC {year} front matter: {int(total.replace(',', ''))} papers were accepted to the Main Conference."
     )
+    assert "Page 4" in result["title"]
     assert "335" not in result["content"]
     assert result == select_extract(doc, requested_id=result["slice_id"])

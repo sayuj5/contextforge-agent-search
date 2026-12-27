@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import time
+from functools import lru_cache
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import httpx
@@ -19,6 +20,12 @@ from app.services.crawler_service import USER_AGENT
 from app.utils.text_processing import query_terms
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _search_tls():
+    """Share public CA settings only. Each query still gets its own cookie jar."""
+    return httpx.create_ssl_context()
 
 
 def _remaining_seconds(deadline: float | None) -> float:
@@ -523,15 +530,18 @@ async def public_discover(
     if remaining <= 0.15:
         return []
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
-    async with httpx.AsyncClient(headers=headers, follow_redirects=False) as client:
+    async with httpx.AsyncClient(headers=headers, follow_redirects=False, verify=_search_tls()) as client:
         entity = _entity_title(query)
         if entity:
             try:
-                exact = await _titles(client, entity, min(3.5, remaining))
+                exact = await _titles(client, entity, min(5.0, remaining))
                 if len(exact) == 1:
                     return await _with_biography(exact, query, end)
             except (EngineError, httpx.HTTPError, ValueError, KeyError, TypeError):
                 logger.debug("Direct title lookup unavailable")
+        remaining = end - time.monotonic()
+        if remaining <= 0.15:
+            return []
         calls = [
             _titles(client, query, remaining),
             _search_wikipedia(client, query, remaining),

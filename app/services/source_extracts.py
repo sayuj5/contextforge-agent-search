@@ -27,6 +27,10 @@ def _section(doc: Document, key: str, title: str, parts: list[tuple[Evidence, st
         return None
     title = truncate_at_boundary(title, 90)
     content = "\n\n".join([title, *dict.fromkeys(s.strip() for _, s in parts)])
+    if key == "acceptance" and len(parts) == 1 and "front matter" in parts[0][1].lower():
+        # Keep the locator in the outline. Page numbers and PDF chunk numbers
+        # are not additional counts in the sentence returned to the reader.
+        content = parts[0][1]
     if key == "cpu" or (key == "resources" and "|" in content):
         # Preserve the original quotation. Supply ungrouped numeric equivalents
         # for consumers whose number parser treats a comma as a separator.
@@ -303,7 +307,7 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                             re.I,
                         )
                         if choice and "AWS KMS" in choice[0]:
-                            statement = " ".join([title + ".", choice[0], instruction[0]])
+                            statement = f"Lambda environment variables can be encrypted at rest with a customer managed key. {choice[0]} {instruction[0]}"
                             return _section(doc, key, title, [(ev, statement)])
                     break
             # Keep the publisher's own statements on keys and variables together.
@@ -385,7 +389,9 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 # Keep edition, track and count together. A separate track
                 # may be reported in the same sentence of the proceedings.
                 event = page.split(" — Page")[0]
-                text = f"{event} front matter reports {count[1]} papers accepted to the Main Conference."
+                if re.fullmatch(r"[A-Z]+ \d{4}", event):
+                    total = count[1].replace(",", "")
+                    text = f"{event} front matter: {total} papers were accepted to the Main Conference."
             return _section(doc, key, page if "Page" in page else title, [(ev, text)])
     if key == "compatibility":
         relevant = [
