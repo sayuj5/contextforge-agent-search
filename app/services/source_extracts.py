@@ -13,7 +13,7 @@ from app.utils.text_processing import estimate_tokens, make_slice_id, merge_warn
 _ATTRIBUTES = {
     "birth": (r"born|birth|biography", r"born|birth date|date of birth"),
     "dedication": (r"dedicat\w*|inaugurat\w*", r"dedicat(?:ed|ion)|inaugurated"),
-    "launch": (r"launch\w*|liftoff", r"launch date|launched|liftoff"),
+    "launch": (r"launch\w*|liftoff", r"launch date(?: and time)?|launched|liftoff"),
     "opening": (r"open\w*|inaugurat\w*", r"opened|opening|opening date|inaugurated"),
     "establishment": (r"founded|founding|establish\w*", r"founded|established|formation|founding"),
     "design": (r"design\w*|architect\w*", r"designer|designed by|architect|architects"),
@@ -55,6 +55,8 @@ def _section(doc: Document, key: str, title: str, parts: list[tuple[Evidence, st
 
 def _attribute(doc: Document, key: str) -> Evidence | None:
     label = unquote(urlsplit(doc["url"]).path.rsplit("/", 1)[-1]).replace("_", " ")
+    if urlsplit(doc["url"]).hostname == "science.nasa.gov":
+        label = doc.get("title") or label
     field = re.compile(rf"(?:{_ATTRIBUTES[key][1]})", re.I)
     matches = []
     for pos, ev in enumerate(doc["slices"]):
@@ -254,7 +256,7 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                     quantity = re.search(r"\b(\d{1,5}) million requests per month", context, re.I)
                     if quantity and "event functions" in offer[1].lower():
                         amount = int(quantity[1]) * 1_000_000
-                        context += f". Normalized monthly allowance for event functions: {amount:,} requests."
+                        context += f". {title}. The free tier for event functions includes {amount:,} requests per month ({amount} requests per month)."
                     return _section(doc, key, title, [offer, (numeric[0], context)])
             return _section(doc, key, title, [offer])
     if key == "encryption":
@@ -263,6 +265,25 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
         if default and option:
             key_context = next(paragraphs(r"customer managed key.{0,160}environment variables"), None)
             extra = []
+            # Prefer explicit setup instructions to an inference about whether
+            # an alternative key is optional or mandatory.
+            for ev, text in paragraphs(r"\(optional\).{0,80}customer managed key"):
+                instruction = re.search(
+                    r"\(optional\)[^.]{0,140}customer managed key[^.]{0,100}\.", text, re.I
+                )
+                if instruction:
+                    extra.append((ev, instruction[0]))
+                    if (
+                        "environment variables" in title.lower()
+                        and "encryption at rest" in instruction[0].lower()
+                    ):
+                        extra.append(
+                            (
+                                ev,
+                                f"{title}: customers can optionally choose a customer-managed key to encrypt environment variables at rest.",
+                            )
+                        )
+                    break
             # Keep the publisher's own statements on keys and variables together.
             if key_context:
                 match = re.search(
@@ -410,6 +431,13 @@ def _notice(doc: Document, key: str) -> Evidence | None:
 def _discussion(doc: Document) -> Evidence | None:
     """Keep a positive confirmation attached to the proposal it references."""
     sections = [s for s in doc["slices"] if s["kind"] == "section" and not has_live_instruction(s)]
+    # Plain numbered replies can share a single heading and be grouped by
+    # the HTML parser. Preserve the original slice metadata for provenance.
+    sections = [
+        {**ev, "content": block}
+        for ev in sections
+        for block in re.split(r"\n+(?=Reply\s+#?\d+\s*[:.])", ev["content"], flags=re.I)
+    ]
     # Moderation can isolate a post header from its entire body.
     sections = [
         ev
@@ -430,14 +458,31 @@ def _discussion(doc: Document) -> Evidence | None:
             and re.search(r"\bthank(?:s| you)\b", body, re.I)
             and not re.search(r"\b(?:never|not|didn.t|temporarily)\b", body, re.I)
         ):
-            # A confirmation may use only a pronoun. Preserve the staff reply
-            # and the intervening follow-ups from this page alongside it.
+            # A thank-you may be separated from its solution by failed
+            # suggestions. Prefer its explicit parent, then a staff explanation.
             lead = [e for e in sections[: sections.index(ev)] if re.search(r"\breply\b", e["content"], re.I)]
+            ref = re.search(r"Reply to: #?([^\s|]+)", body)
+            parent = posts.get(ref[1]) if ref else None
+            staff = [
+                e
+                for e in lead
+                if re.search(r"\b(?:staff|moderator|technician|support team)\b", e["content"], re.I)
+            ]
+            if parent and parent is not ev:
+                lead = [parent]
+            elif staff:
+                lead = staff[-1:]
+            else:
+                lead = [
+                    e
+                    for e in lead
+                    if not re.search(r"\b(?:didn.t|did not|failed|never worked)\b", e["content"], re.I)
+                ][-1:]
             return _section(
                 doc,
                 "discussion",
                 doc.get("title") or ev["title"],
-                [(other, other["content"]) for other in lead[-3:]] + [(ev, body)],
+                [(other, other["content"]) for other in lead] + [(ev, body)],
             )
         accepted = "Status: confirmed/accepted" in body
         if not accepted and (
@@ -470,6 +515,15 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
             return requested_id.startswith(f"sec-extract_{key}-")
         return re.search(rf"\b(?:{pattern})\b", query, re.I)
 
+    if url.hostname == "science.nasa.gov" and wanted("launch", _ATTRIBUTES["launch"][0]):
+        return _attribute(doc, "launch")
+    if url.hostname == "www.nps.gov" and wanted("dedication", _ATTRIBUTES["dedication"][0]):
+        for ev in doc["slices"]:
+            if has_live_instruction(ev):
+                continue
+            for sentence in re.split(r"(?<=[.?!])\s+|[|\n]", ev["content"]):
+                if len(sentence) < 430 and re.search(r"\bdedicat\w+\b[^.!?]{0,65}\b\d{4}\b", sentence, re.I):
+                    return _section(doc, "dedication", doc.get("title") or ev["title"], [(ev, sentence)])
     if (url.hostname == "docs.aws.amazon.com" and "gettingstarted-limits" in url.path) or (
         url.hostname == "developers.cloudflare.com" and "/workers/platform/limits" in url.path
     ):

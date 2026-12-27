@@ -398,35 +398,35 @@ async def _release_history(product: str, query: str, deadline: float) -> list[Ca
 
 async def _proceedings(venue: str, deadline: float, query: str = "") -> list[Candidate]:
     base = "https://aclanthology.org"
-    # Keep time for discovery of the individual front matter if a cold
-    # catalog request stalls. A retry shares the same per-URL lock.
-    url = f"{base}/venues/{venue}/"
-    try:
-        index_html = await _catalog(url, min(deadline, time.monotonic() + 5.0))
-    except (TimeoutError, EngineError) as exc:
-        if isinstance(exc, EngineError) and exc.code != "internal":
-            raise
-        index_html = await _catalog(url, deadline)
-    index = await asyncio.to_thread(BeautifulSoup, index_html, "lxml")
-    volumes = {}
-    for link in index.select('a[href^="/volumes/"]'):
-        match = re.fullmatch(r"/volumes/(\d{4})\.([a-z]+)-long/", link["href"])
-        if match and match[2] == venue:
-            volumes[match[1]] = link.get_text(" ", strip=True)
 
-    async def front(year: str):
+    async def front(year: str) -> Candidate | None:
         path = f"{base}/{year}.{venue}-long.0/"
         soup = BeautifulSoup(await _catalog(path, deadline), "lxml")
+        volume = soup.select_one(f'a[href="/volumes/{year}.{venue}-long/"]')
         pdf = soup.select_one('a[href$=".pdf"]')
-        if not pdf or not soup.title or "front matter" not in soup.title.get_text().lower():
+        if not volume or not pdf or not soup.title or "front matter" not in soup.title.get_text().lower():
             return None
         url = urljoin(path, pdf["href"])
-        if urlsplit(url).hostname == "aclanthology.org":
-            return _item(url, f"{year} {volumes[year]} — Front Matter")
+        if url == f"{base}/{year}.{venue}-long.0.pdf":
+            return _item(url, f"{year} {volume.get_text(' ', strip=True)} — Front Matter")
         return None
 
+    # The current and previous calendar years are the upper bound on
+    # published annual editions. Verify both volume links and front matter
+    # concurrently. Missing years (including biennial venues) need the index.
+    current = date.today().year
+    recent = [str(current), str(current - 1)]
+    pair = await asyncio.gather(*(front(y) for y in recent), return_exceptions=True)
+    if all(isinstance(item, dict) for item in pair):
+        return _edition(pair, query)
+    index = BeautifulSoup(await _catalog(f"{base}/venues/{venue}/", deadline), "lxml")
+    years = set()
+    for link in index.select('a[href^="/volumes/"]'):
+        match = re.fullmatch(r"/volumes/(\d{4})\.([a-z]+)-long/", link["href"])
+        if match and match[2] == venue and int(match[1]) <= current:
+            years.add(match[1])
     results = await asyncio.gather(
-        *(front(y) for y in _edition(sorted(volumes, reverse=True)[:2], query)), return_exceptions=True
+        *(front(y) for y in _edition(sorted(years, reverse=True)[:2], query)), return_exceptions=True
     )
     return [x for x in results if isinstance(x, dict)]
 
@@ -722,8 +722,53 @@ async def _provider_docs(query: str, role: str, deadline: float) -> list[Candida
     return []
 
 
+async def _agency_history(query: str, deadline: float) -> list[Candidate]:
+    """Look for a requested agency's own event record before broad search."""
+    if re.search(r"\bNASA\b", query, re.I) and re.search(r"\blaunch(?:ed)?\b", query, re.I):
+        subject = re.search(
+            r"\b([A-Za-z][A-Za-z0-9-]{2,30}) (?:Space |X-ray )?(?:Telescope|Observatory|Probe|Orbiter|Rover)\b",
+            query,
+            re.I,
+        )
+        if subject:
+            url = f"https://science.nasa.gov/mission/{subject[1].lower()}/"
+            soup = BeautifulSoup(await _catalog(url, deadline), "lxml")
+            name = soup.title.get_text(" ", strip=True) if soup.title else ""
+            if subject[0].lower() in name.lower() and re.search(
+                r"\blaunch date\b", soup.get_text(" ", strip=True), re.I
+            ):
+                return [_item(url, name)]
+    if re.search(r"\b(?:NPS|National Park Service)\b", query, re.I) and re.search(
+        r"\bdedicat\w+\b", query, re.I
+    ):
+        base = "https://www.nps.gov"
+        index = BeautifulSoup(await _catalog(f"{base}/aboutus/national-park-system.htm", deadline), "lxml")
+        matches = {}
+        for a in index.select("a[href]"):
+            link = urlsplit(urljoin(base, a["href"]))
+            if link.hostname not in {"nps.gov", "www.nps.gov"} or not re.fullmatch(
+                r"/[a-z]{4}/(?:index.htm)?", link.path
+            ):
+                continue
+            name = a.get_text(" ", strip=True)
+            short = re.split(r"\s+National (?:Monument|Park|Historic|Memorial|Preserve|Recreation)", name)[0]
+            if len(short) > 4 and re.search(rf"\b{re.escape(short)}\b", query, re.I):
+                matches[link.path[:6]] = name
+        if len(matches) == 1:
+            park, name = next(iter(matches.items()))
+            url = f"{base}{park}learn/historyculture/index.htm"
+            page = BeautifulSoup(await _catalog(url, deadline), "lxml")
+            text = " ".join(page.stripped_strings)
+            if re.search(r"\bdedicat\w+\b[^.!?]{0,65}\b\d{4}\b", text, re.I):
+                return [_item(url, f"{name} — History & Culture (National Park Service)")]
+    return []
+
+
 async def lookup(query: str, deadline: float, *, role: str | None = None) -> list[Candidate]:
     """Use exact references when available, otherwise search relevant source catalogs."""
+    agency = await _agency_history(query, deadline)
+    if agency:
+        return agency
     if role:
         docs = await _provider_docs(query, role, deadline)
         if docs:
