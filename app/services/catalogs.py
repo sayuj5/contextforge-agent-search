@@ -162,7 +162,12 @@ async def _indexed_filing(query: str, year: str, deadline: float) -> list[Candid
             if not pdf:
                 # Only serve the filing as statement evidence if the table is present.
                 try:
-                    if not await filings.prepare(link, deadline, _read):
+                    # Do not lose the already verified index link when a
+                    # slow statement preview consumes the remaining budget.
+                    preview_end = deadline - 0.65
+                    async with asyncio.timeout_at(preview_end):
+                        prepared = await filings.prepare(link, preview_end, _read)
+                    if not prepared:
                         continue
                 except (EngineError, TimeoutError) as exc:
                     # The publisher already confirmed the filing URL and period.
@@ -170,6 +175,8 @@ async def _indexed_filing(query: str, year: str, deadline: float) -> list[Candid
                     # gets a fresh budget to fetch it if the alternate is absent.
                     if isinstance(exc, TimeoutError) or exc.code == "internal":
                         unverified = [_item(link, f"{label} {year} Form 10-K")]
+                    if unverified and deadline - time.monotonic() < 1:
+                        return unverified
                     continue
             return [_item(link, f"{label} {year} " + ("Annual Report" if pdf else "Form 10-K"))]
         except (EngineError, TimeoutError):
@@ -594,7 +601,7 @@ async def _awards(query: str, deadline: float) -> list[Candidate]:
     if len(results) > 1 and re.search(r"\b(?:birth|born|birthplace)\b", query, re.I):
         # Use birth metadata only. Death locations and later affiliations
         # can otherwise match the wrong person in the same award.
-        end = min(deadline - 0.25, time.monotonic() + 5.5)
+        end = min(deadline - 0.65, time.monotonic() + 9.0)
         if end > time.monotonic():
             await asyncio.gather(*(_birthplace(item, end) for item in results))
     # Resolve explicit places or names against the publisher's fact cards.

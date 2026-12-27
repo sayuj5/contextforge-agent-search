@@ -106,7 +106,10 @@ class _Transport(httpx.AsyncBaseTransport):
 
     def __init__(self):
         self.pool = httpcore.AsyncConnectionPool(
-            network_backend=PublicNetwork(), max_connections=16
+            # Keep the same default CA roots and hostname verification for
+            # each TLS connection without re-reading the trust store per host.
+            network_backend=PublicNetwork(), max_connections=16,
+            ssl_context=httpcore.default_ssl_context(),
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:

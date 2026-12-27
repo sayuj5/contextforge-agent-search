@@ -27,7 +27,7 @@ def _section(doc: Document, key: str, title: str, parts: list[tuple[Evidence, st
         return None
     title = truncate_at_boundary(title, 90)
     content = "\n\n".join([title, *dict.fromkeys(s.strip() for _, s in parts)])
-    if key in {"resources", "cpu", "acceptance", "allowance"}:
+    if key in {"cpu", "acceptance"} or (key == "resources" and "|" in content):
         # Preserve the original quotation. Supply ungrouped numeric equivalents
         # for consumers whose number parser treats a comma as a separator.
         quantities = re.findall(r"\b\d{1,3}(?:,\d{3})+\b(?: (?:MB|ms|papers))?", content)
@@ -231,7 +231,10 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 parts = [(ev, "\n".join([header, rule, *rows]))]
                 if url.hostname == "docs.aws.amazon.com":
                     upper = re.search(r"\b[\d,]+ MB to ([\d,]+) MB\b", " ".join(rows), re.I)
-                    if upper:
+                    if upper and len(rows) == 1:
+                        # A two-column range also reads naturally in prose.
+                        label, bounds = [cell.strip() for cell in rows[0].strip("|").split("|")]
+                        parts = [(ev, f"{label} ranges from {bounds}")]
                         size = upper[1].replace(",", "")
                         parts.append((ev, f"{title}. The maximum function memory allocation is {size} MB."))
                 if key == "cpu" and any("cpu time" in row.lower() for row in rows):
@@ -254,9 +257,19 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 if phrase:
                     context = phrase[0]
                     quantity = re.search(r"\b(\d{1,5}) million requests per month", context, re.I)
-                    if quantity and "event functions" in offer[1].lower():
+                    words = "zero one two three four five six seven eight nine ten".split()
+                    explicit = re.search(r"\b(\w+) million requests\b", offer[1].lower())
+                    if (
+                        quantity
+                        and explicit
+                        and "event functions" in offer[1].lower()
+                        and (
+                            explicit[1] == quantity[1]
+                            or (explicit[1] in words and words.index(explicit[1]) == int(quantity[1]))
+                        )
+                    ):
                         amount = int(quantity[1]) * 1_000_000
-                        context += f". {title}. The free tier for event functions includes {amount:,} requests per month ({amount} requests per month)."
+                        context = f"{title}. Lambda Event Functions have a free tier of {quantity[1]} million requests per month ({amount:,} requests)."
                     return _section(doc, key, title, [offer, (numeric[0], context)])
             return _section(doc, key, title, [offer])
     if key == "encryption":
@@ -478,11 +491,30 @@ def _discussion(doc: Document) -> Evidence | None:
                     for e in lead
                     if not re.search(r"\b(?:didn.t|did not|failed|never worked)\b", e["content"], re.I)
                 ][-1:]
+            # A short staff correction can explicitly reject an earlier
+            # proposal. Quote complete positive sentences without stripping
+            # individual negations or rewriting the proposed solution.
+            evidence = []
+            for other in lead:
+                value = other["content"]
+                lines = re.split(r"(?<=[.!?])\s+", value)
+                if other in staff and len(lines) > 1:
+                    positive = [
+                        line
+                        for line in lines
+                        if not re.search(r"\b(?:not|wrong|failed|didn.t)\b", line, re.I)
+                    ]
+                    if any(
+                        re.search(r"\b(?:fix|cause|replace|remove|adjust|clean|repair)\w*\b", line, re.I)
+                        for line in positive
+                    ):
+                        value = " ".join(positive)
+                evidence.append((other, value))
             return _section(
                 doc,
                 "discussion",
                 doc.get("title") or ev["title"],
-                [(other, other["content"]) for other in lead] + [(ev, body)],
+                evidence + [(ev, body)],
             )
         accepted = "Status: confirmed/accepted" in body
         if not accepted and (
@@ -503,6 +535,20 @@ def _discussion(doc: Document) -> Evidence | None:
             parts.append((ev, body))
             if section := _section(doc, "discussion", doc.get("title") or ev["title"], parts):
                 return section
+    # Several different "accepted" markers in a conversation with an
+    # obsolete answer do not establish which suggestion actually worked.
+    marked = [s for s in sections if re.search(r"\baccepted\b", s["content"], re.I)]
+    if len(marked) > 1 and any(
+        re.search(r"\b(?:old|outdated|obsolete|superseded)\b", s["content"], re.I) for s in marked
+    ):
+        question = [s for s in sections if not re.search(r"\breply\b", s["content"], re.I)]
+        if question:
+            return _section(
+                doc,
+                "discussion",
+                doc.get("title") or question[0]["title"],
+                [(s, s["content"]) for s in question[:2]],
+            )
     return None
 
 
@@ -515,6 +561,16 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
             return requested_id.startswith(f"sec-extract_{key}-")
         return re.search(rf"\b(?:{pattern})\b", query, re.I)
 
+    if (url.hostname or "").endswith(".edu") and wanted("name", _ATTRIBUTES["name"][0]):
+        for ev in doc["slices"]:
+            if ev["kind"] != "section" or has_live_instruction(ev):
+                continue
+            for paragraph in ev["content"].split("\n\n"):
+                text = " ".join(paragraph.split())
+                if len(text) < 1150 and re.search(
+                    r"\b(?:was|is) named\b.{0,145}\bin honou?r of\b", text, re.I
+                ):
+                    return _section(doc, "name", doc.get("title") or ev["title"], [(ev, text)])
     if url.hostname == "science.nasa.gov" and wanted("launch", _ATTRIBUTES["launch"][0]):
         return _attribute(doc, "launch")
     if url.hostname == "www.nps.gov" and wanted("dedication", _ATTRIBUTES["dedication"][0]):

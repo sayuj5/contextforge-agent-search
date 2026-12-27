@@ -366,7 +366,61 @@ def _biography_link(html: str, source: str, design: bool) -> Candidate | None:
     return None
 
 
+async def _mission_history(item: Candidate, end: float) -> Candidate | None:
+    """Use an attributed university mission site when it offers a naming history."""
+    source = item["url"]
+    if urlparse(source).hostname != "en.wikipedia.org":
+        return None
+    html = await catalogs._catalog(source, end)
+    tree = etree.HTML(html, parser=etree.HTMLParser(no_network=True, recover=True))
+    if tree is None:
+        return None
+    title = item["title"].split(" - ")[0]
+    subject = title.split()[0].casefold()
+    if not re.fullmatch(r"[a-z][a-z0-9-]{2,30}", subject):
+        return None
+    for link in tree.xpath("//table[contains(@class,'infobox')]//a[@href]"):
+        parts = urlparse(link.get("href"))
+        if parts.scheme != "https" or not re.fullmatch(
+            re.escape(subject) + r"\.[a-z0-9-]+\.edu", parts.netloc
+        ):
+            continue
+        site = f"https://{parts.netloc}/"
+        index = BeautifulSoup(await catalogs._catalog(urljoin(site, "about/"), end), "lxml")
+        for a in index.select("a[href]"):
+            caption = a.get_text(" ", strip=True)
+            if not re.fullmatch(
+                rf"(?:naming {re.escape(subject)}|the name|namesake|origin of the name)", caption, re.I
+            ):
+                continue
+            url = urljoin(urljoin(site, "about/"), a["href"])
+            target = urlparse(url)
+            if target.scheme != "https" or target.netloc != parts.netloc or target.query:
+                continue
+            detail = BeautifulSoup(await catalogs._catalog(url, end), "lxml")
+            text = " ".join(detail.get_text(" ", strip=True).split())
+            match = re.search(
+                r"\b(?:was|is) named\b.{0,145}\b(?:in honou?r of|after|for)\b[^.]{5,125}", text, re.I
+            )
+            if match and title.casefold() in text.casefold():
+                return catalogs._item(url, f"{title} — {caption}", match[0])
+        break
+    return None
+
+
 async def _with_biography(items: list[Candidate], query: str, end: float) -> list[Candidate]:
+    if (
+        items
+        and re.search(r"\bNASA\b", query, re.I)
+        and re.search(r"\b(?:namesake|name origin|origin of (?:the )?name)\b", query, re.I)
+        and not re.search(r"\b(?:born|birth|biography)\b", query, re.I)
+    ):
+        try:
+            async with asyncio.timeout_at(min(end - 0.3, time.monotonic() + 7)):
+                if history := await _mission_history(items[0], end):
+                    return [history]
+        except (EngineError, TimeoutError, ValueError, OSError, httpx.HTTPError):
+            logger.debug("Mission naming page unavailable")
     if not re.search(r"\b(?:born|birth|biography)\b", query, re.I):
         return items
     design = bool(re.search(r"\b(?:design\w*|architect)\b", query, re.I))
@@ -409,7 +463,8 @@ async def public_discover(
     try:
         async with asyncio.timeout(
             max(0.1, timeout - 0.5)
-            if catalogs._FINANCIAL.search(query) or re.search(r"\b(?:nobel|proceedings|front matter)\b", query, re.I)
+            if catalogs._FINANCIAL.search(query)
+            or re.search(r"\b(?:nobel|proceedings|front matter)\b", query, re.I)
             else min(9.0, timeout * 0.75)
         ):
             primary = await catalogs.lookup(query, end, role=role)
