@@ -199,6 +199,25 @@ npm run build
 4. Click the outline entry to retrieve evidence. Compare **Raw text** with the formatted table and use **Copy evidence**. Expand **Source details** to show the exact slice ID.
 5. Try **Sydney Opera House** for a different source type, or enter your own query. Recent searches last only for the current page session. Clear history before recording a new take.
 
+### Why the evidence has this shape
+
+An agent often sees only one passage. A value such as `128 MB` is ambiguous without its resource name and plan. ContextForge keeps the publisher's column headings and a Markdown separator on selected table rows. A single biographical field instead becomes a sentence naming the subject and event, followed by the original field value. For a row with multiple possible years, the engine avoids choosing a year on the reader's behalf. Number conversions appear separately under **Normalized quantities** so a reader can check them against the original.
+
+The outline token count helps an agent choose how much to read. It estimates size and has no bearing on which facts a source supports. The demo captures a particular source revision and formatter. Adding the Markdown separator to the Workers table changes its estimate from 41 to 51 tokens while retaining the same quota rows.
+
+### Why discovery and ranking are separate
+
+- **Time-sensitive questions.** The engine filters the publisher's release history by date and series before choosing the latest or preceding edition. Two searches can therefore address different versions while sharing a cutoff.
+- **Questions spanning pages.** For an attributed design or namesake, a link in the original article can resolve an ambiguous person. The biographical evidence has its own URL and slice ID. Each opened excerpt belongs to one source.
+- **Audience and trust.** A role can change which publisher document is most relevant. For ambiguous site results, the engine can request a second search with general audience terms and read bounded anonymous previews. Login credentials stay within their original scope. Reported examples of instructions carry a warning, while live instructions are excluded from the recommended evidence.
+- **Reliability.** Concurrent requests share short-lived publisher indexes. The search budget reserves time for a second financial archive. If a publisher lists a valid filing but the preview times out, inspection can retry the source with a fresh budget. None of these steps supplies a value when a document is unavailable.
+
+### How we checked the prototype
+
+We ran the official Produck launcher against the local HTTP service, using the smoke check before scored practice. We compared per-task grades with the previous build, then replayed failing retrieval patterns and added offline tests using invented documents. For example, two separate searches for the latest and preceding edition exposed a sorting bug that a single two-result search had missed. The UI smoke test exercises the same three endpoints through the demo server.
+
+The practice board measures the public tasks. Source availability, changing pages and independent queries still affect results. A practice score does not establish performance on the private evaluation.
+
 ## 12. Known limitations
 
 - Public sources require internet access and can change or rate-limit requests. The UI displays the engine's retrieved text and source metadata. It does not generate a separate answer.

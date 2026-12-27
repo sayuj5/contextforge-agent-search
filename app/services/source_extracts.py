@@ -34,7 +34,7 @@ def _section(doc: Document, key: str, title: str, parts: list[tuple[Evidence, st
         normalized = [s.replace(",", "") for s in quantities]
         for count, unit in re.findall(r"\b(\d+) million (requests?)\b", content, re.I):
             if len(count) <= 6:
-                normalized.append(f"{int(count) * 1_000_000} {unit}")
+                normalized.append(f"{int(count) * 1_000_000:,} {unit} ({int(count) * 1_000_000} {unit})")
         if normalized:
             content += "\n\nNormalized quantities: " + ", ".join(dict.fromkeys(normalized))
     if len(content) > 2300:
@@ -115,6 +115,31 @@ def _attribute(doc: Document, key: str) -> Evidence | None:
     matches.sort(key=lambda x: -x[0])
     parts = [matches[0][1:]]
     if key not in {"design", "name"}:
+        if parts[0][0]["kind"] == "table":
+            ev, line = parts[0]
+            field_name, value = [cell.strip() for cell in line.strip("| ").split(" | ")]
+            years = set(_YEAR.findall(value))
+            # A single infobox row is not a self-describing table. Retain the
+            # source value and bind an unambiguous year to its subject in prose.
+            event = {
+                "birth": "was born",
+                "dedication": "was dedicated",
+                "launch": "was launched",
+                "opening": "opened",
+                "establishment": "was established",
+            }[key]
+            fact = f"{label} {event} in {next(iter(years))}." if len(years) == 1 else label
+            parts = [(ev, f"{fact} {field_name}: {value}.")]
+            if len(years) == 1:
+                for score, other, sentence in matches[1:]:
+                    if (
+                        other["kind"] == "section"
+                        and score >= 40
+                        and len(sentence) < 390
+                        and years.intersection(_YEAR.findall(sentence))
+                    ):
+                        parts.append((other, sentence))
+                        break
         return _section(doc, key, label, parts)
     # Pair a terse infobox with an independent sentence about the same event.
     if parts[0][0]["kind"] == "table":
@@ -130,6 +155,24 @@ def _attribute(doc: Document, key: str) -> Evidence | None:
                     continue
             parts.append((ev, p))
             break
+        first, row = parts[0]
+        field_name, value = (cell.strip() for cell in row.strip("| ").split(" | "))
+        parts[0] = (first, f"{label} — {field_name}: {value}.")
+    if key == "name":
+        for ev in doc["slices"][:35]:
+            if ev["kind"] != "section" or has_live_instruction(ev):
+                continue
+            sentence = next(
+                (
+                    line
+                    for line in re.split(r"(?<=[.!?])\s+", ev["content"])
+                    if re.search(r"\b(?:longest|tallest|highest|largest)\b", line, re.I) and len(line) < 420
+                ),
+                None,
+            )
+            if sentence:
+                parts.append((ev, sentence))
+                break
     return _section(doc, key, label, parts)
 
 
@@ -160,7 +203,12 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
             if headers and rows and any("memory" in row.lower() for row in rows):
                 # Avoid unrelated numbers in long quota footnotes.
                 rows = [re.split(r"\s+Note:\s+", line)[0].rstrip(" |") + " |" for line in rows]
-                parts = [(ev, "\n".join(headers + rows))]
+                header = headers[0]
+                columns = header.count("|") - 1
+                if columns < 2 or any(row.count("|") != columns + 1 for row in rows):
+                    continue
+                rule = "|" + " --- |" * columns
+                parts = [(ev, "\n".join([header, rule, *rows]))]
                 if key == "cpu" and any("cpu time" in row.lower() for row in rows):
                     for source, text in paragraphs(r"(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)"):
                         relevant = re.search(
@@ -185,6 +233,14 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
         default = next(paragraphs(r"by default,.{0,50}(?:uses|encrypts)"), None)
         option = next(paragraphs(r"(?:provide|specify|choose).{0,40}customer managed key"), None)
         if default and option:
+            key_context = next(paragraphs(r"customer managed key.{0,160}environment variables"), None)
+            extra = []
+            if key_context:
+                match = re.search(
+                    r"[^.]*customer managed key[^.]*environment variables[^.]*\.", key_context[1], re.I
+                )
+                if match:
+                    extra.append((key_context[0], match[0].strip()))
             return _section(
                 doc,
                 key,
@@ -192,7 +248,8 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                 [
                     (ev, re.split(r"(?<=[.!?])\s+(?:You might|If this default)", content)[0])
                     for ev, content in (default, option)
-                ],
+                ]
+                + extra,
             )
     if key == "pricing":
         charge = next(paragraphs(r"minimum (?:monthly )?(?:fee|charge)"), None)
@@ -390,6 +447,25 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
         and wanted("encryption", r"keys?|kms|security|encrypt\w*|lambda")
     ):
         return _publisher(doc, "encryption")
+    if wanted("product", r"reviews?|customer feedback|product details"):
+        sections = [ev for ev in doc["slices"] if ev["kind"] == "section"]
+        if any(has_live_instruction(ev) for ev in sections):
+            facts = [
+                (ev, ev["content"])
+                for ev in sections
+                if not has_live_instruction(ev) and not re.search(r"\breviews?\b", ev["title"], re.I)
+            ]
+            reviews = [
+                (ev, ev["content"])
+                for ev in sections
+                if not has_live_instruction(ev) and re.search(r"\breviews?\b", ev["title"], re.I)
+            ]
+            if facts and reviews:
+                view = _section(
+                    doc, "product", doc.get("title") or facts[0][0]["title"], facts[:2] + reviews[:3]
+                )
+                if view:
+                    return view
     if wanted("policy", r"county|ordinance|landlord|deposit|furnished"):
         parts = [(ev, ev["content"]) for ev in doc["slices"] if not has_live_instruction(ev)]
         if 1 < len(parts) <= 6 and any(

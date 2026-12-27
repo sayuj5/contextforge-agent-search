@@ -840,7 +840,7 @@ def _extract_post_header(post: Tag) -> tuple[str, str | None]:
     dt = _extract_time_attr(post)
     if dt:
         meta_parts.append(f"Date: {dt}")
-    return (" | ".join(meta_parts), dt)
+    return ("\n".join(meta_parts), dt)
 
 
 def _extract_blocks_from_html(

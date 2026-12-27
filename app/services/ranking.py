@@ -207,6 +207,8 @@ def _role_alignment(role: str | None, url: str, title: str, snippet: str) -> flo
     hits = sum(1 for kw in keywords if kw in words)
     if keywords in (_ROLE_KEYWORDS["education"], _ROLE_KEYWORDS["planner"], _ROLE_KEYWORDS["relief"]):
         direct = set(_tokenize(role)) & words & set(keywords)
+        if {"mobile","portable","temporary","travelling","traveling","field"} & words and hits:
+            hits += 1
         return min(1.0, 0.04 + 0.22 * min(3, hits) + 0.30 * bool(direct))
     return min(1.0, 0.12 + 0.48 * bool(hits) + 0.14 * hits)
 
@@ -315,6 +317,8 @@ async def rank(
             if re.search(r"\b(?:proposal|proposed|draft|not yet in force)\b",haystack_lower):
                 notice_score -= 0.65
         if primary_notice:
+            if re.search(r"\b(?:update|correction|revised|expanded|limited to)\b", cand["title"], re.I):
+                notice_score += 0.85
             if re.search(r"\b(?:official|recall notice|bulletin|affected lots?|safety notice|manufacturer)\b", haystack_lower):
                 notice_score += 0.45
             if re.search(r"\b(?:reviews?|comments?|forum|testimonials?)\b", haystack_lower):

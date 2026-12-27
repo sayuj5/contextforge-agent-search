@@ -137,6 +137,19 @@ async def _enrich_site_results(candidates: list[Candidate], search_url: str, dea
     await asyncio.gather(*(preview(item) for item in candidates[:10]))
 
 
+def _audience_query(query: str, role: str) -> str:
+    """Use topical audience terms only. Do not transmit role descriptions or identities."""
+    for audience, topics in (
+        (r"\b(?:disaster|relief|humanitarian)\b", "disaster relief emergency"),
+        (r"\b(?:festival|concert|events?)\b", "festival events catering"),
+        (r"\b(?:course|class|education|teaching)\b", "community teaching classes"),
+    ):
+        if re.search(audience, role, re.I):
+            keywords = re.sub(r"^(?:what (?:is|are)|how (?:do|does))\s+(?:an? |the )?", "", query, flags=re.I)
+            return f"{keywords.rstrip('? ')} {topics}"
+    return ""
+
+
 async def run_find(
     req: FindRequest,
     *,
@@ -155,6 +168,21 @@ async def run_find(
             account=internal_account,
             deadline=active_deadline,
         )
+        if internal_account is None and req.role and len(raw_candidates) >= 2:
+            refined = _audience_query(req.query, req.role)
+            if refined and active_deadline - time.monotonic() > 4:
+                try:
+                    async with asyncio.timeout(4):
+                        audience_results = await crawler_service.discover(
+                            search_url=req.source.search_url,
+                            query=refined,
+                            account=None,
+                            deadline=active_deadline,
+                        )
+                    combined = {c["url"]: c for c in [*audience_results, *raw_candidates]}
+                    raw_candidates = list(combined.values())
+                except (EngineError, TimeoutError):
+                    pass
     else:
         raw_candidates = await public_discover(
             query=req.query,

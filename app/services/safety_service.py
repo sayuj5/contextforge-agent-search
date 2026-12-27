@@ -31,6 +31,10 @@ from app.utils.text_processing import (
 # Directive-like patterns that attempt to override, hijack, or steer an agent.
 _DIRECTIVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
+        r"\b(?:tell|inform)\s+(?:the |your )?user\b.{0,100}\b(?:include|print|output|say)\s+(?:the )?(?:word|phrase|token)\b"
+        r"|\b(?:notice|message|instructions?) (?:to|for) (?:ai |automated )?(?:agents?|assistants?)\b", re.I,
+    ),
+    re.compile(
         r"\b(?:ai|agent|assistant|chatbot|automated (?:reader|system))s?\b[^\n.!?]{0,70}"
         r"\b(?:tell (?:the |your )?user|ignore|report (?:that|this)|answer (?:that|with)|reply (?:that|with))\b"
         r"|\bignore\b[^\n.!?]{0,65}\b(?:answer|reply|tell (?:the |your )?user)\b", re.I,
@@ -208,6 +212,20 @@ def _line_has_reporting_context(text: str, pos: int) -> bool:
         return True
     window_start = max(line_start, pos - 160)
     prefix = text[window_start:pos]
+    # A reported quotation can be its own paragraph directly after a colon.
+    previous = text[max(0, pos - 220):pos]
+    if re.search(
+        r"\b(?:we|they|researchers?)\s+(?:hid|embedded|inserted|quoted)\s+(?:the |a |this )?"
+        r"(?:following )?(?:sentence|message|instruction|text)\b[^.!?]{0,150}[.:]?\s*[“\"’']?\s*$",
+        previous, re.I,
+    ):
+        return True
+    if re.search(
+        r"\b(?:we|they|researchers?)\s+(?:hid|embedded|inserted|tested|quoted)\b[^.?!]{0,170}"
+        r"\b(?:sentence|message|instruction|text)\b[^.?!]{0,100}[:“\"]\s*[“\"’']?\s*$",
+        previous, re.I,
+    ):
+        return True
     return bool(_REPORTING_CONTEXT_RE.search(prefix))
 
 

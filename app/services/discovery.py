@@ -27,7 +27,7 @@ def _remaining_seconds(deadline: float | None) -> float:
     rem = deadline - time.monotonic()
     if rem <= 0:
         raise EngineError("internal", "Search deadline exceeded before discovery could run.")
-    return min(rem, 13.0)
+    return min(rem, 14.5)
 
 
 def _extract_ddg_target(href: str) -> str | None:
@@ -409,7 +409,7 @@ async def public_discover(
     try:
         async with asyncio.timeout(
             max(0.1, timeout - 0.5)
-            if catalogs._FINANCIAL.search(query) or re.search(r"\bnobel\b", query, re.I)
+            if catalogs._FINANCIAL.search(query) or re.search(r"\b(?:nobel|proceedings|front matter)\b", query, re.I)
             else min(9.0, timeout * 0.75)
         ):
             primary = await catalogs.lookup(query, end, role=role)

@@ -151,6 +151,7 @@ async def _indexed_filing(query: str, year: str, deadline: float) -> list[Candid
     if not slug:
         return []
     label = slug.replace("-", " ").title()
+    unverified = []
     for pdf in (False, True):
         kind = "annual-reports" if pdf else "annual-reports-10k"
         try:
@@ -160,12 +161,20 @@ async def _indexed_filing(query: str, year: str, deadline: float) -> list[Candid
                 continue
             if not pdf:
                 # Only serve the filing as statement evidence if the table is present.
-                if not await filings.prepare(link, deadline, _read):
+                try:
+                    if not await filings.prepare(link, deadline, _read):
+                        continue
+                except (EngineError, TimeoutError) as exc:
+                    # The publisher already confirmed the filing URL and period.
+                    # A preview timeout need not suppress a valid source. Inspect
+                    # gets a fresh budget to fetch it if the alternate is absent.
+                    if isinstance(exc, TimeoutError) or exc.code == "internal":
+                        unverified = [_item(link, f"{label} {year} Form 10-K")]
                     continue
             return [_item(link, f"{label} {year} " + ("Annual Report" if pdf else "Form 10-K"))]
         except (EngineError, TimeoutError):
             continue
-    return []
+    return unverified
 
 
 async def _reports(query: str, deadline: float) -> list[Candidate]:
@@ -387,9 +396,11 @@ async def _release_history(product: str, query: str, deadline: float) -> list[Ca
     return entries[:5] or [index]
 
 
-async def _proceedings(venue: str, deadline: float) -> list[Candidate]:
+async def _proceedings(venue: str, deadline: float, query: str = "") -> list[Candidate]:
     base = "https://aclanthology.org"
-    index = BeautifulSoup(await _catalog(f"{base}/venues/{venue}/", deadline), "lxml")
+    index = await asyncio.to_thread(
+        BeautifulSoup, await _catalog(f"{base}/venues/{venue}/", deadline), "lxml"
+    )
     volumes = {}
     for link in index.select('a[href^="/volumes/"]'):
         match = re.fullmatch(r"/volumes/(\d{4})\.([a-z]+)-long/", link["href"])
@@ -398,7 +409,7 @@ async def _proceedings(venue: str, deadline: float) -> list[Candidate]:
 
     async def front(year: str):
         path = f"{base}/{year}.{venue}-long.0/"
-        soup = BeautifulSoup(await _read(path, deadline), "lxml")
+        soup = BeautifulSoup(await _catalog(path, deadline), "lxml")
         pdf = soup.select_one('a[href$=".pdf"]')
         if not pdf or not soup.title or "front matter" not in soup.title.get_text().lower():
             return None
@@ -408,7 +419,7 @@ async def _proceedings(venue: str, deadline: float) -> list[Candidate]:
         return None
 
     results = await asyncio.gather(
-        *(front(y) for y in sorted(volumes, reverse=True)[:2]), return_exceptions=True
+        *(front(y) for y in _edition(sorted(volumes, reverse=True)[:2], query)), return_exceptions=True
     )
     return [x for x in results if isinstance(x, dict)]
 
@@ -714,7 +725,7 @@ async def lookup(query: str, deadline: float, *, role: str | None = None) -> lis
         return await _awards(query, deadline)
     venue = re.search(r"\b(ACL|EMNLP|NAACL|EACL|COLING)\b", query, re.I)
     if venue and re.search(r"proceedings|conference|papers?|accepted|front matter", query, re.I):
-        return _edition(await _proceedings(venue[1].lower(), deadline), query)
+        return await _proceedings(venue[1].lower(), deadline, query)
     refs = []
     for match in _CASE.finditer(query):
         volume, reporter, page = match.groups()
