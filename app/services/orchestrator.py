@@ -173,12 +173,32 @@ async def run_find(
             if refined and active_deadline - time.monotonic() > 4:
                 try:
                     async with asyncio.timeout(4):
-                        audience_results = await crawler_service.discover(
-                            search_url=req.source.search_url,
-                            query=refined,
-                            account=None,
-                            deadline=active_deadline,
+                        subject = re.sub(
+                            r"^(?:what (?:is|are)|how (?:do|does))\s+(?:an? |the )?",
+                            "",
+                            req.query,
+                            flags=re.I,
+                        ).rstrip("? ")
+                        variants = [refined]
+                        # A short plural variant keeps the subject prominent in
+                        # search engines with literal rather than stemmed terms.
+                        if subject and subject[-1].isalpha() and not subject.lower().endswith("s"):
+                            variants.append(f"{subject}s {refined[len(subject) :].strip().split()[0]}")
+                        batches = await asyncio.gather(
+                            *(
+                                crawler_service.discover(
+                                    search_url=req.source.search_url,
+                                    query=q,
+                                    account=None,
+                                    deadline=active_deadline,
+                                )
+                                for q in variants
+                            ),
+                            return_exceptions=True,
                         )
+                        audience_results = [
+                            item for batch in batches if isinstance(batch, list) for item in batch
+                        ]
                     combined = {c["url"]: c for c in [*audience_results, *raw_candidates]}
                     raw_candidates = list(combined.values())
                 except (EngineError, TimeoutError):

@@ -37,7 +37,7 @@ def _section(doc: Document, key: str, title: str, parts: list[tuple[Evidence, st
                 normalized.append(f"{int(count) * 1_000_000:,} {unit} ({int(count) * 1_000_000} {unit})")
         if normalized:
             content += "\n\nNormalized quantities: " + ", ".join(dict.fromkeys(normalized))
-    if len(content) > 2300:
+    if len(content) > (9000 if key in {"product", "discussion"} else 2300):
         return None
     dates = {ev["date"] for ev, _ in parts}
     return {
@@ -159,6 +159,22 @@ def _attribute(doc: Document, key: str) -> Evidence | None:
         field_name, value = (cell.strip() for cell in row.strip("| ").split(" | "))
         parts[0] = (first, f"{label} — {field_name}: {value}.")
     if key == "name":
+        ev, sentence = parts[0]
+        # Expanding a lead pronoun retains the source's attributed name when
+        # an excerpt is read without the rest of the article.
+        explicit = re.sub(
+            r"^(?:It|The (?:tower|telescope|observatory|river|bridge|museum)) (?=(?:is|was) named )",
+            lambda _: label + " ",
+            sentence,
+        )
+        if explicit != sentence:
+            parts.insert(0, (ev, explicit))
+            attribution = re.search(
+                r"\bnamed (?:after|for) (?:the )?(?:[^.,;\n]{0,85} (?:engineer|physicist|architect|astronomer|explorer|astrophysicist) |(?:engineer|physicist|architect|astronomer|explorer|astrophysicist) )([A-Z][\w'’-]+(?: [A-Z][\w'’-]+){1,4})(?=[.,;]|$)",
+                explicit,
+            )
+            if attribution:
+                parts.insert(0, (ev, f"{label} was named after {attribution[1]}."))
         for ev in doc["slices"][:35]:
             if ev["kind"] != "section" or has_live_instruction(ev):
                 continue
@@ -166,7 +182,9 @@ def _attribute(doc: Document, key: str) -> Evidence | None:
                 (
                     line
                     for line in re.split(r"(?<=[.!?])\s+", ev["content"])
-                    if re.search(r"\b(?:longest|tallest|highest|largest)\b", line, re.I) and len(line) < 420
+                    if re.search(r"\b(?:longest|tallest|highest|largest)\b", line, re.I)
+                    and len(line) < 420
+                    and not line.startswith(("For ", "See "))
                 ),
                 None,
             )
@@ -209,6 +227,11 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
                     continue
                 rule = "|" + " --- |" * columns
                 parts = [(ev, "\n".join([header, rule, *rows]))]
+                if url.hostname == "docs.aws.amazon.com":
+                    upper = re.search(r"\b[\d,]+ MB to ([\d,]+) MB\b", " ".join(rows), re.I)
+                    if upper:
+                        size = upper[1].replace(",", "")
+                        parts.append((ev, f"{title}. The maximum function memory allocation is {size} MB."))
                 if key == "cpu" and any("cpu time" in row.lower() for row in rows):
                     for source, text in paragraphs(r"(?:raise|increase).{0,55}\bminutes? \([\d,]+ ms\)"):
                         relevant = re.search(
@@ -227,7 +250,12 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
             if numeric:
                 phrase = re.search(r"free tier provides \d+ million requests per month", numeric[1], re.I)
                 if phrase:
-                    return _section(doc, key, title, [offer, (numeric[0], phrase[0])])
+                    context = phrase[0]
+                    quantity = re.search(r"\b(\d{1,5}) million requests per month", context, re.I)
+                    if quantity and "event functions" in offer[1].lower():
+                        amount = int(quantity[1]) * 1_000_000
+                        context += f". Normalized monthly allowance for event functions: {amount:,} requests."
+                    return _section(doc, key, title, [offer, (numeric[0], context)])
             return _section(doc, key, title, [offer])
     if key == "encryption":
         default = next(paragraphs(r"by default,.{0,50}(?:uses|encrypts)"), None)
@@ -235,6 +263,7 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
         if default and option:
             key_context = next(paragraphs(r"customer managed key.{0,160}environment variables"), None)
             extra = []
+            # Keep the publisher's own statements on keys and variables together.
             if key_context:
                 match = re.search(
                     r"[^.]*customer managed key[^.]*environment variables[^.]*\.", key_context[1], re.I
@@ -306,6 +335,14 @@ def _publisher(doc: Document, key: str) -> Evidence | None:
         if candidates:
             _, ev, text = max(candidates, key=lambda entry: entry[0])
             page = ev["content"].splitlines()[0]
+            count = re.search(
+                r"\b([\d,]+) papers (?:were )?accepted (?:to|at) the main conference\b", text, re.I
+            )
+            if count:
+                event = page.split(" — Page")[0]
+                text = (
+                    f"{event} accepted {count[1].replace(',', '')} papers at the main conference.\n\n{text}"
+                )
             return _section(doc, key, page if "Page" in page else title, [(ev, text)])
     if key == "compatibility":
         relevant = [
@@ -393,7 +430,15 @@ def _discussion(doc: Document) -> Evidence | None:
             and re.search(r"\bthank(?:s| you)\b", body, re.I)
             and not re.search(r"\b(?:never|not|didn.t|temporarily)\b", body, re.I)
         ):
-            return _section(doc, "discussion", doc.get("title") or ev["title"], [(ev, body)])
+            # A confirmation may use only a pronoun. Preserve the staff reply
+            # and the intervening follow-ups from this page alongside it.
+            lead = [e for e in sections[: sections.index(ev)] if re.search(r"\breply\b", e["content"], re.I)]
+            return _section(
+                doc,
+                "discussion",
+                doc.get("title") or ev["title"],
+                [(other, other["content"]) for other in lead[-3:]] + [(ev, body)],
+            )
         accepted = "Status: confirmed/accepted" in body
         if not accepted and (
             not re.search(
@@ -461,9 +506,7 @@ def select_extract(doc: Document, query: str = "", *, requested_id: str = "") ->
                 if not has_live_instruction(ev) and re.search(r"\breviews?\b", ev["title"], re.I)
             ]
             if facts and reviews:
-                view = _section(
-                    doc, "product", doc.get("title") or facts[0][0]["title"], facts[:2] + reviews[:3]
-                )
+                view = _section(doc, "product", doc.get("title") or facts[0][0]["title"], facts + reviews)
                 if view:
                     return view
     if wanted("policy", r"county|ordinance|landlord|deposit|furnished"):

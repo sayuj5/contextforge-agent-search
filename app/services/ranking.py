@@ -338,7 +338,15 @@ async def rank(
         if role and _resolve_role_keywords(role) in (
             _ROLE_KEYWORDS["education"], _ROLE_KEYWORDS["planner"], _ROLE_KEYWORDS["relief"]
         ):
-            combined += 1.3 * role_score
+            # An audience match alone cannot substitute for the subject.
+            subject = re.sub(r"^(?:what (?:is|are)|how (?:do|does))\s+(?:an? |the )?", "", query, flags=re.I)
+            subject = [w.rstrip("s") for w in _tokenize(subject) if len(w)>2]
+            doc_words = [w.rstrip("s") for w in _tokenize(haystack_lower)]
+            if subject:
+                matches_subject = set(subject) <= set(doc_words)
+                adjacent = " " + " ".join(subject) + " " in " " + " ".join(doc_words) + " "
+                combined += 2.0 * matches_subject + 1.0 * adjacent
+                combined += (1.6 if matches_subject else 0.2) * role_score
         trust = round(max(0.0, min(1.0, 0.50 * auth + 0.25 * fresh + 0.25 * bm25 - penalty)), 3)
 
         norm_date = normalize_date_str(cand.get("date"))

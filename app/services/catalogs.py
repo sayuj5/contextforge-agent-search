@@ -398,9 +398,16 @@ async def _release_history(product: str, query: str, deadline: float) -> list[Ca
 
 async def _proceedings(venue: str, deadline: float, query: str = "") -> list[Candidate]:
     base = "https://aclanthology.org"
-    index = await asyncio.to_thread(
-        BeautifulSoup, await _catalog(f"{base}/venues/{venue}/", deadline), "lxml"
-    )
+    # Keep time for discovery of the individual front matter if a cold
+    # catalog request stalls. A retry shares the same per-URL lock.
+    url = f"{base}/venues/{venue}/"
+    try:
+        index_html = await _catalog(url, min(deadline, time.monotonic() + 5.0))
+    except (TimeoutError, EngineError) as exc:
+        if isinstance(exc, EngineError) and exc.code != "internal":
+            raise
+        index_html = await _catalog(url, deadline)
+    index = await asyncio.to_thread(BeautifulSoup, index_html, "lxml")
     volumes = {}
     for link in index.select('a[href^="/volumes/"]'):
         match = re.fullmatch(r"/volumes/(\d{4})\.([a-z]+)-long/", link["href"])
