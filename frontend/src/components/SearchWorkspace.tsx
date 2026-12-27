@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, History, Search, X } from "lucide-react";
+import { FlaskConical, Plus, ChevronDown, ChevronUp, History, Search, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ApiClientError,
@@ -19,6 +19,9 @@ import { LoadingState } from "./LoadingState";
 import { InspectionPanel } from "./evidence/InspectionPanel";
 import { ResultList } from "./evidence/ResultList";
 import { SliceViewer } from "./evidence/SliceViewer";
+
+import { EvidenceLab } from "./lab/EvidenceLab";
+import { MAX_PASSAGES, type Passage } from "./lab/optimizer";
 
 interface RecentSearch {
   query: string;
@@ -53,6 +56,26 @@ export function SearchWorkspace() {
   const [isOpeningSlice, setIsOpeningSlice] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
   const [openedSlice, setOpenedSlice] = useState<OpenResponse | null>(null);
+
+  const [showLab, setShowLab] = useState(false);
+  const [passages, setPassages] = useState<Passage[]>([]);
+  const pinned = passages.some(p => p.slice_id === openedSlice?.slice_id && p.url === selectedResult?.url);
+
+  function switchView(lab: boolean) {
+    setShowLab(lab);
+    document.documentElement.scrollTop = 0;
+  }
+
+  function pinPassage() {
+    if (!openedSlice?.content || !selectedResult || !selectedOutlineItem || pinned) return;
+    const passage = {
+      ...openedSlice,
+      url: selectedResult.url,
+      title: selectedOutlineItem.title,
+      tokens: selectedOutlineItem.tokens,
+    };
+    setPassages(current => [...current, passage]);
+  }
 
   const searchAbortRef = useRef<AbortController | null>(null);
   const inspectAbortRef = useRef<AbortController | null>(null);
@@ -290,6 +313,19 @@ export function SearchWorkspace() {
 
   return (
     <div>
+      <nav className="lab-nav" aria-label="Workspace">
+        <button type="button" aria-pressed={!showLab} onClick={() => switchView(false)}>
+          <Search size={15} /> Search
+        </button>
+        <button type="button" aria-pressed={showLab} onClick={() => switchView(true)}>
+          <FlaskConical size={16} /> Evidence Lab <span>{passages.length}</span>
+        </button>
+      </nav>
+      <div hidden={!showLab}>
+        <EvidenceLab items={passages} onRemove={item => setPassages(list => list.filter(p => p !== item))}
+          onSearch={() => switchView(false)} />
+      </div>
+      <div hidden={showLab}>
       <section className="search-panel" aria-label="Search workspace">
         <form onSubmit={handleSubmit} noValidate>
           <div className="search-form-row">
@@ -519,6 +555,17 @@ export function SearchWorkspace() {
             }
           />
 
+          {openedSlice?.content && !isOpeningSlice && !openError && (
+            <div className="lab-pin">
+              <button type="button" className="btn btn-sm btn-primary"
+                disabled={!pinned && passages.length >= MAX_PASSAGES}
+                onClick={pinned ? () => switchView(true) : pinPassage}>
+                {pinned ? <FlaskConical size={14} /> : <Plus size={14} />}
+                {pinned ? "View in Lab" : passages.length >= MAX_PASSAGES ? "Lab full" : "Add to Lab"}
+              </button>
+              <span role="status">{pinned ? "Added · " : ""}{passages.length} of {MAX_PASSAGES} passages</span>
+            </div>
+          )}
           {outline.length > 0 && <SliceViewer
             key={selectedSliceId}
             slice={openedSlice}
@@ -533,6 +580,7 @@ export function SearchWorkspace() {
             }
           />}
         </section>
+      </div>
       </div>
     </div>
   );
